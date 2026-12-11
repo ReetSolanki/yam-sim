@@ -157,3 +157,28 @@ body,
 .hud-error {
   color: #ff7875;
 }
+
+.btn-primary {
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(91, 157, 255, 0.5);
+  background: #2b5cb8;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-primary:hover {
+  background: #366dd4;
+}
+
+.ik-status {
+  margin-bottom: 10px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #c9d6e6;
+}

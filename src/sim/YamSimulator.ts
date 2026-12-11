@@ -26,6 +26,7 @@ export class YamSimulator {
   public readonly dt: number;
   public readonly armActuators: ActuatorInfo[];
   public readonly gripperActuator: ActuatorInfo;
+  public readonly graspSiteId: number;
 
   private readonly homeKeyId: number;
   private readonly cubeQposAdr: number;
@@ -57,6 +58,15 @@ export class YamSimulator {
     }
     this.cubeQposAdr = this.model.jnt_qposadr[cubeJointId] as number;
     this.cubeDofAdr = this.model.jnt_dofadr[cubeJointId] as number;
+
+    this.graspSiteId = this.mujoco.mj_name2id(
+      this.model,
+      this.mujoco.mjtObj.mjOBJ_SITE.value,
+      'yam_grasp_site'
+    );
+    if (this.graspSiteId < 0) {
+      throw new Error('Missing yam_grasp_site in scene MJCF');
+    }
 
     const actuators = this.readActuators();
     const gripper = actuators.find((a) => a.isGripper);
@@ -162,7 +172,26 @@ export class YamSimulator {
     ];
   }
 
+  public getEndEffectorPose(): { position: Vec3; zAxis: Vec3 } {
+    const p = this.graspSiteId * 3;
+    const m = this.graspSiteId * 9;
+    return {
+      position: [
+        this.data.site_xpos[p + 0] as number,
+        this.data.site_xpos[p + 1] as number,
+        this.data.site_xpos[p + 2] as number,
+      ],
+      // Column 2 of row-major 3x3 site_xmat = local +Z axis in world frame
+      zAxis: [
+        this.data.site_xmat[m + 2] as number,
+        this.data.site_xmat[m + 5] as number,
+        this.data.site_xmat[m + 8] as number,
+      ],
+    };
+  }
+
   public getState(): SimState {
+    const ee = this.getEndEffectorPose();
     return {
       time: this.simTime,
       jointPositions: this.armActuators.map(
@@ -170,6 +199,8 @@ export class YamSimulator {
       ),
       gripperPosition: this.data.qpos[this.gripperActuator.qposAdr] as number,
       cubePosition: this.getCubePosition(),
+      eePosition: ee.position,
+      eeZAxis: ee.zAxis,
     };
   }
 

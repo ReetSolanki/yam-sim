@@ -13,11 +13,14 @@ export interface ControlPanelCallbacks {
   onResetHome: () => void;
   onDropTable: () => void;
   onDropBin: () => void;
+  onRunIKTest: () => void;
+  onManualMode: () => void;
 }
 
 export class ControlPanel {
   private readonly jointRows: SliderRow[] = [];
   private readonly gripperRow: SliderRow;
+  private readonly ikStatusEl: HTMLDivElement;
 
   constructor(
     container: HTMLElement,
@@ -31,12 +34,29 @@ export class ControlPanel {
     const header = document.createElement('div');
     header.className = 'panel-header';
     header.innerHTML = `
-      <span>Manual Control</span>
+      <span>YAM Control</span>
       <button type="button" class="btn-reset">Reset Home</button>
     `;
-    const resetBtn = header.querySelector('.btn-reset') as HTMLButtonElement;
-    resetBtn.addEventListener('click', () => callbacks.onResetHome());
+    (header.querySelector('.btn-reset') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onResetHome());
     container.appendChild(header);
+
+    const ikRow = document.createElement('div');
+    ikRow.className = 'panel-actions';
+    ikRow.innerHTML = `
+      <button type="button" class="btn-primary" data-action="ik-test">Run 10-Pt IK Test</button>
+      <button type="button" class="btn-action" data-action="manual">Manual Sliders</button>
+    `;
+    (ikRow.querySelector('[data-action="ik-test"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onRunIKTest());
+    (ikRow.querySelector('[data-action="manual"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onManualMode());
+    container.appendChild(ikRow);
+
+    this.ikStatusEl = document.createElement('div');
+    this.ikStatusEl.className = 'ik-status';
+    this.ikStatusEl.textContent = 'IK Test: Ready';
+    container.appendChild(this.ikStatusEl);
 
     const dropRow = document.createElement('div');
     dropRow.className = 'panel-actions';
@@ -141,6 +161,10 @@ export class ControlPanel {
       element: wrapper,
       controls: { input, targetEl, actualEl },
     };
+  }
+
+  public setIKStatus(text: string): void {
+    this.ikStatusEl.textContent = `IK Test: ${text}`;
   }
 
   public setTargets(command: ControlCommand): void {

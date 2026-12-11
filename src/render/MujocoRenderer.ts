@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import type { Vec3 } from '../control/types';
+import type { MarkerStatus } from '../control/IKTestController';
 import type { MujocoData, MujocoModel, MujocoModule } from '../sim/mujocoLoader';
 import { validateCubePlacement, WORKSPACE } from '../sim/workspace';
 
@@ -9,6 +11,13 @@ interface RenderedGeom {
 }
 
 export type TableClickHandler = (x: number, y: number) => void;
+
+const MARKER_COLORS: Record<MarkerStatus, number> = {
+  pending: 0x8b9bb0,
+  active: 0xffd166,
+  pass: 0x35d07f,
+  fail: 0xff4d4f,
+};
 
 function createCheckerTexture(): THREE.CanvasTexture {
   const size = 256;
@@ -78,6 +87,12 @@ export class MujocoRenderer {
   private pointerDownPos: { x: number; y: number } | null = null;
   private tableClickHandler: TableClickHandler | null = null;
 
+  private readonly ikMarkerGroup = new THREE.Group();
+  private readonly ikMarkerMeshes: THREE.Mesh[] = [];
+  private readonly tcpDot: THREE.Mesh;
+  private readonly tcpRay: THREE.Line;
+  private readonly tcpRayPosAttr: THREE.BufferAttribute;
+
   constructor(container: HTMLElement, mujoco: MujocoModule, model: MujocoModel) {
     this.container = container;
 
@@ -140,6 +155,23 @@ export class MujocoRenderer {
     this.rejectMarker.visible = false;
     this.mujocoRoot.add(this.rejectMarker);
 
+    this.mujocoRoot.add(this.ikMarkerGroup);
+
+    this.tcpDot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.005, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x00e5ff })
+    );
+    this.mujocoRoot.add(this.tcpDot);
+
+    const rayGeo = new THREE.BufferGeometry();
+    this.tcpRayPosAttr = new THREE.BufferAttribute(new Float32Array(6), 3);
+    rayGeo.setAttribute('position', this.tcpRayPosAttr);
+    this.tcpRay = new THREE.Line(
+      rayGeo,
+      new THREE.LineBasicMaterial({ color: 0x00e5ff })
+    );
+    this.mujocoRoot.add(this.tcpRay);
+
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.handlePointerDown);
     dom.addEventListener('pointermove', this.handlePointerMove);
@@ -156,6 +188,48 @@ export class MujocoRenderer {
     this.rejectMarker.position.set(x, y, 0.0025);
     this.rejectMarker.visible = true;
     this.rejectUntil = performance.now() + 700;
+  }
+
+  public updateTcpMarker(pos: Vec3, zAxis: Vec3): void {
+    this.tcpDot.position.set(pos[0], pos[1], pos[2]);
+    const len = 0.045;
+    this.tcpRayPosAttr.setXYZ(0, pos[0], pos[1], pos[2]);
+    this.tcpRayPosAttr.setXYZ(
+      1,
+      pos[0] + zAxis[0] * len,
+      pos[1] + zAxis[1] * len,
+      pos[2] + zAxis[2] * len
+    );
+    this.tcpRayPosAttr.needsUpdate = true;
+  }
+
+  public setIKMarkers(markers: Array<{ pos: Vec3; status: MarkerStatus }>): void {
+    while (this.ikMarkerMeshes.length < markers.length) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.0075, 16, 12),
+        new THREE.MeshBasicMaterial({
+          color: MARKER_COLORS.pending,
+          transparent: true,
+          opacity: 0.85,
+        })
+      );
+      this.ikMarkerGroup.add(mesh);
+      this.ikMarkerMeshes.push(mesh);
+    }
+
+    for (let i = 0; i < this.ikMarkerMeshes.length; i++) {
+      const mesh = this.ikMarkerMeshes[i];
+      if (i < markers.length) {
+        const { pos, status } = markers[i];
+        mesh.visible = true;
+        mesh.position.set(pos[0], pos[1], pos[2]);
+        (mesh.material as THREE.MeshBasicMaterial).color.setHex(
+          MARKER_COLORS[status]
+        );
+      } else {
+        mesh.visible = false;
+      }
+    }
   }
 
   private setupLights(): void {
@@ -289,7 +363,6 @@ export class MujocoRenderer {
     );
     this.pointerDownPos = null;
 
-    // Ignore drags meant for OrbitControls
     if (dist > 5 || !this.tableClickHandler) return;
 
     const pt = this.raycastTabletop(event);
@@ -308,7 +381,6 @@ export class MujocoRenderer {
     const floorTexture = createCheckerTexture();
 
     for (let i = 0; i < model.ngeom; i++) {
-      // Skip collision/debug geom groups (yam.xml puts visual geoms in group 2, collision in group 3)
       const group = model.geom_group[i] as number;
       if (group >= 3) continue;
 

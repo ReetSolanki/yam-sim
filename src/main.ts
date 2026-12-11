@@ -2,7 +2,10 @@ import './style.css';
 import { loadYamSimulation } from './sim/mujocoLoader';
 import { CONTROL_HZ, YamSimulator } from './sim/YamSimulator';
 import { validateCubePlacement } from './sim/workspace';
+import type { Controller } from './control/types';
 import { ManualController } from './control/ManualController';
+import { computeDownwardTiltDeg, YamIK } from './control/YamIK';
+import { IKTestController } from './control/IKTestController';
 import { MujocoRenderer } from './render/MujocoRenderer';
 import { ControlPanel } from './ui/ControlPanel';
 
@@ -26,15 +29,27 @@ async function init(): Promise<void> {
     const sim = new YamSimulator(loaded);
     const homeCmd = sim.resetToHome();
 
-    const controller = new ManualController(
+    const manualController = new ManualController(
       sim.armActuators.map((a) => ({ min: a.min, max: a.max })),
       { min: sim.gripperActuator.min, max: sim.gripperActuator.max },
       homeCmd
     );
 
-    const syncResetUI = (cmd: ReturnType<YamSimulator['resetToHome']>): void => {
-      controller.setCommand(cmd);
-      panel.setTargets(cmd);
+    const ik = new YamIK(sim.mujoco, sim.model, sim.armActuators, sim.graspSiteId);
+    const ikTestController = new IKTestController(ik);
+    let activeController: Controller = manualController;
+
+    const renderer = new MujocoRenderer(viewport, sim.mujoco, sim.model);
+
+    const switchToManual = (cmd?: ReturnType<YamSimulator['resetToHome']>): void => {
+      const targetCmd = cmd ?? {
+        jointTargets: sim.getState().jointPositions,
+        gripperTarget: sim.getState().gripperPosition,
+      };
+      activeController = manualController;
+      manualController.setCommand(targetCmd);
+      panel.setTargets(targetCmd);
+      renderer.setIKMarkers([]);
     };
 
     const panel = new ControlPanel(
@@ -43,18 +58,42 @@ async function init(): Promise<void> {
       sim.gripperActuator,
       homeCmd,
       {
-        onJointChange: (idx, val) => controller.setJointTarget(idx, val),
-        onGripperChange: (val) => controller.setGripperTarget(val),
-        onResetHome: () => syncResetUI(sim.resetToHome()),
-        onDropTable: () => syncResetUI(sim.dropCubeAt(0.32, -0.05, 0.16)),
-        onDropBin: () => syncResetUI(sim.dropCubeAt(0.28, 0.24, 0.18)),
+        onJointChange: (idx, val) => {
+          if (activeController !== manualController) {
+            switchToManual();
+          }
+          manualController.setJointTarget(idx, val);
+        },
+        onGripperChange: (val) => {
+          if (activeController !== manualController) {
+            switchToManual();
+          }
+          manualController.setGripperTarget(val);
+        },
+        onResetHome: () => {
+          switchToManual(sim.resetToHome());
+          panel.setIKStatus('Ready');
+        },
+        onDropTable: () => {
+          switchToManual(sim.dropCubeAt(0.32, -0.05, 0.16));
+        },
+        onDropBin: () => {
+          switchToManual(sim.dropCubeAt(0.28, 0.24, 0.18));
+        },
+        onRunIKTest: () => {
+          sim.resetToHome();
+          ikTestController.start(sim.getState().jointPositions);
+          activeController = ikTestController;
+          renderer.setIKMarkers(ikTestController.getMarkers());
+        },
+        onManualMode: () => {
+          switchToManual();
+        },
       }
     );
 
-    const renderer = new MujocoRenderer(viewport, sim.mujoco, sim.model);
-
     let notice: HudNotice = {
-      text: 'Click inside the green zone on the table to place the cube',
+      text: 'Click "Run 10-Pt IK Test" to verify IK reach & downward pose',
       isError: false,
       expiresAt: Number.POSITIVE_INFINITY,
     };
@@ -64,19 +103,13 @@ async function init(): Promise<void> {
       if (check.valid) {
         sim.placeCubeAt(x, y);
         const msg = `Placed cube at (${x.toFixed(3)}, ${y.toFixed(3)}) m`;
-        console.log(msg);
         notice = { text: msg, isError: false, expiresAt: performance.now() + 3000 };
       } else {
         renderer.flashRejectedPoint(x, y);
         const msg = `Rejected (${x.toFixed(3)}, ${y.toFixed(3)}): ${check.reason}`;
-        console.warn(msg);
         notice = { text: msg, isError: true, expiresAt: performance.now() + 3000 };
       }
     });
-
-    console.log(
-      `Scene loaded: nq=${sim.model.nq}, nu=${sim.model.nu}, ngeom=${sim.model.ngeom}`
-    );
 
     let lastTime = performance.now();
 
@@ -86,21 +119,30 @@ async function init(): Promise<void> {
       const frameDt = (now - lastTime) / 1000;
       lastTime = now;
 
-      sim.step(frameDt, controller);
+      sim.step(frameDt, activeController);
 
       const state = sim.getState();
       panel.updateActuals(state);
+      renderer.updateTcpMarker(state.eePosition, state.eeZAxis);
+
+      if (activeController === ikTestController) {
+        renderer.setIKMarkers(ikTestController.getMarkers());
+        panel.setIKStatus(ikTestController.getSummaryText());
+      }
 
       if (hud) {
-        const rate = state.time > 0.25 ? sim.getControlTickCount() / state.time : CONTROL_HZ;
-        const [cx, cy, cz] = state.cubePosition;
+        const rate =
+          state.time > 0.25 ? sim.getControlTickCount() / state.time : CONTROL_HZ;
+        const [ex, ey, ez] = state.eePosition;
+        const tiltDeg = computeDownwardTiltDeg(state.eeZAxis);
         const activeNotice = now < notice.expiresAt ? notice : null;
         const statusHtml = activeNotice
           ? `<div class="hud-status ${activeNotice.isError ? 'hud-error' : 'hud-ok'}">${activeNotice.text}</div>`
           : '';
         hud.innerHTML =
-          `<div>Ctrl: ${rate.toFixed(1)} Hz (${controller.name}) • ` +
-          `Cube: (${cx.toFixed(3)}, ${cy.toFixed(3)}, ${cz.toFixed(3)}) m</div>${statusHtml}`;
+          `<div>Ctrl: ${rate.toFixed(1)} Hz (${activeController.name}) • ` +
+          `TCP: (${ex.toFixed(3)}, ${ey.toFixed(3)}, ${ez.toFixed(3)}) m • ` +
+          `Tilt: ${tiltDeg.toFixed(1)}°</div>${statusHtml}`;
       }
 
       renderer.sync(sim.data);
