@@ -164,15 +164,16 @@ export class YamSimulator {
     return this.getHomeCommand();
   }
 
-  public placeCubeAt(x: number, y: number, z = CUBE_DROP_Z): void {
+  public placeCubeAt(x: number, y: number, z = CUBE_DROP_Z, yaw = 0): void {
     const qAdr = this.cubeQposAdr;
+    const halfYaw = yaw * 0.5;
     this.data.qpos[qAdr + 0] = x;
     this.data.qpos[qAdr + 1] = y;
     this.data.qpos[qAdr + 2] = z;
-    this.data.qpos[qAdr + 3] = 1;
+    this.data.qpos[qAdr + 3] = Math.cos(halfYaw);
     this.data.qpos[qAdr + 4] = 0;
     this.data.qpos[qAdr + 5] = 0;
-    this.data.qpos[qAdr + 6] = 0;
+    this.data.qpos[qAdr + 6] = Math.sin(halfYaw);
 
     const vAdr = this.cubeDofAdr;
     for (let i = 0; i < 6; i++) {
@@ -182,9 +183,9 @@ export class YamSimulator {
     this.mujoco.mj_forward(this.model, this.data);
   }
 
-  public dropCubeAt(x: number, y: number, z: number): ControlCommand {
+  public dropCubeAt(x: number, y: number, z: number, yaw = 0): ControlCommand {
     const cmd = this.resetToHome();
-    this.placeCubeAt(x, y, z);
+    this.placeCubeAt(x, y, z, yaw);
     return cmd;
   }
 

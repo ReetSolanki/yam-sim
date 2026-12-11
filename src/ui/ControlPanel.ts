@@ -16,6 +16,7 @@ export interface ControlPanelCallbacks {
   onDropBin: () => void;
   onRunIKTest: () => void;
   onRunPickPlace: () => void;
+  onRunGraspTest: () => void;
   onManualMode: () => void;
 }
 
@@ -23,7 +24,7 @@ export class ControlPanel {
   private readonly jointRows: SliderRow[] = [];
   private readonly gripperRow: SliderRow;
   private readonly fsmStatusEl: HTMLDivElement;
-  private readonly ikStatusEl: HTMLDivElement;
+  private readonly testStatusEl: HTMLDivElement;
 
   constructor(
     container: HTMLElement,
@@ -64,19 +65,19 @@ export class ControlPanel {
     const toolsRow = document.createElement('div');
     toolsRow.className = 'panel-actions';
     toolsRow.innerHTML = `
-      <button type="button" class="btn-primary" data-action="ik-test">10-Pt IK Test</button>
-      <button type="button" class="btn-action" data-action="table">Reset Cube</button>
+      <button type="button" class="btn-primary" data-action="grasp-test">Grasp Stress (6x)</button>
+      <button type="button" class="btn-action" data-action="ik-test">10-Pt IK Test</button>
     `;
+    (toolsRow.querySelector('[data-action="grasp-test"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onRunGraspTest());
     (toolsRow.querySelector('[data-action="ik-test"]') as HTMLButtonElement)
       .addEventListener('click', () => callbacks.onRunIKTest());
-    (toolsRow.querySelector('[data-action="table"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onDropTable());
     container.appendChild(toolsRow);
 
-    this.ikStatusEl = document.createElement('div');
-    this.ikStatusEl.className = 'ik-status';
-    this.ikStatusEl.textContent = 'IK Test: Ready';
-    container.appendChild(this.ikStatusEl);
+    this.testStatusEl = document.createElement('div');
+    this.testStatusEl.className = 'ik-status';
+    this.testStatusEl.textContent = 'Tests: Ready';
+    container.appendChild(this.testStatusEl);
 
     const jointsGroup = document.createElement('div');
     jointsGroup.className = 'panel-group';
@@ -112,13 +113,19 @@ export class ControlPanel {
     this.gripperRow = gripperRow.controls;
     container.appendChild(gripperRow.element);
 
-    // Keep drop-bin helper accessible at the bottom for quick testing
-    const binBtn = document.createElement('button');
-    binBtn.type = 'button';
-    binBtn.className = 'btn-action btn-full';
-    binBtn.textContent = 'Drop Cube in Bin';
-    binBtn.addEventListener('click', () => callbacks.onDropBin());
-    container.appendChild(binBtn);
+    const dropRow = document.createElement('div');
+    dropRow.className = 'panel-actions';
+    dropRow.style.marginTop = '10px';
+    dropRow.style.marginBottom = '0';
+    dropRow.innerHTML = `
+      <button type="button" class="btn-action" data-action="table">Reset Cube</button>
+      <button type="button" class="btn-action" data-action="bin">Drop in Bin</button>
+    `;
+    (dropRow.querySelector('[data-action="table"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onDropTable());
+    (dropRow.querySelector('[data-action="bin"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onDropBin());
+    container.appendChild(dropRow);
   }
 
   private createSliderRow(
@@ -189,7 +196,8 @@ export class ControlPanel {
     if (status.state === 'TIMEOUT' && status.failureReason) {
       this.fsmStatusEl.textContent = `TIMEOUT: ${status.failureReason}`;
     } else if (status.state === 'DONE') {
-      this.fsmStatusEl.textContent = `State: DONE (${status.totalElapsedS.toFixed(1)}s)`;
+      this.fsmStatusEl.textContent =
+        `State: DONE (${status.totalElapsedS.toFixed(1)}s, slip ${status.grasp.maxSlipMm.toFixed(1)} mm)`;
     } else if (status.state === 'IDLE') {
       this.fsmStatusEl.textContent = 'State: IDLE';
     } else {
@@ -198,8 +206,8 @@ export class ControlPanel {
     }
   }
 
-  public setIKStatus(text: string): void {
-    this.ikStatusEl.textContent = `IK Test: ${text}`;
+  public setTestStatus(text: string): void {
+    this.testStatusEl.textContent = text;
   }
 
   public setTargets(command: ControlCommand): void {

@@ -1,12 +1,14 @@
 import type { ControlCommand, Controller, SimState, Vec3 } from './types';
 import { computeDownwardTiltDeg, YamIK } from './YamIK';
 import { CONTROL_HZ } from '../sim/YamSimulator';
+import { validateCubePlacement } from '../sim/workspace';
 
 export type PickPlaceState =
   | 'IDLE'
   | 'OPEN_GRIPPER'
   | 'APPROACH_CUBE'
   | 'DESCEND_TO_CUBE'
+  | 'RECOVER_RETREAT'
   | 'CLOSE_GRIPPER'
   | 'LIFT_CUBE'
   | 'MOVE_TO_BIN'
@@ -17,12 +19,19 @@ export type PickPlaceState =
   | 'DONE'
   | 'TIMEOUT';
 
+export interface GraspMetrics {
+  maxSlipMm: number;
+  maxDownwardSlipMm: number;
+  droppedDuringCarry: boolean;
+}
+
 export interface PickPlaceStatus {
   state: PickPlaceState;
   stateElapsedS: number;
   stateTimeoutS: number;
   totalElapsedS: number;
   failureReason: string | null;
+  grasp: GraspMetrics;
 }
 
 const STATE_TIMEOUTS_S: Record<PickPlaceState, number> = {
@@ -30,7 +39,8 @@ const STATE_TIMEOUTS_S: Record<PickPlaceState, number> = {
   OPEN_GRIPPER: 1.5,
   APPROACH_CUBE: 4.5,
   DESCEND_TO_CUBE: 3.5,
-  CLOSE_GRIPPER: 1.5,
+  RECOVER_RETREAT: 2.5,
+  CLOSE_GRIPPER: 1.8,
   LIFT_CUBE: 3.5,
   MOVE_TO_BIN: 4.5,
   LOWER_TO_BIN: 3.0,
@@ -44,16 +54,19 @@ const STATE_TIMEOUTS_S: Record<PickPlaceState, number> = {
 const GRIPPER_OPEN = 0.037;
 const GRIPPER_CLOSE = 0.0;
 const GRIPPER_OPEN_THRESHOLD = 0.032;
+const GRIPPER_JAM_THRESHOLD = 0.026; // if forced below this during descend, retreat & re-open
+const MAX_RECOVER_RETRIES = 1;
 
-const APPROACH_Z = 0.110;
+const APPROACH_Z = 0.115;
 const GRASP_Z = 0.021; // fingertip pad center at cube center (0.020), tips ~4.5 mm above table
 const LIFT_Z = 0.125;  // cube bottom at 0.105 m -> 3.6 cm above 0.069 m bin rim
 const DROP_Z = 0.095;
 
 const MAX_JOINT_STEP_PER_TICK = 1.6 / CONTROL_HZ; // rad per 20 Hz tick
-const SLOW_CARTESIAN_SPEED = 0.14;                // m/s for vertical descend/lift
-const TRANSIT_CARTESIAN_SPEED = 0.22;             // m/s for horizontal transit
-const CLOSE_HOLD_TICKS = Math.round(0.65 * CONTROL_HZ);
+const DESCEND_LIFT_SPEED = 0.11;                  // m/s average speed for gentle lift/lower
+const TRANSIT_SPEED = 0.18;                       // m/s average speed for horizontal carry
+const CLOSE_RAMP_TICKS = Math.round(0.40 * CONTROL_HZ);
+const CLOSE_HOLD_TICKS = Math.round(0.80 * CONTROL_HZ);
 const RELEASE_HOLD_TICKS = Math.round(0.55 * CONTROL_HZ);
 const SETTLE_TICKS = 3;
 
@@ -67,6 +80,11 @@ function lerp3(a: Vec3, b: Vec3, t: number): Vec3 {
     a[1] + (b[1] - a[1]) * t,
     a[2] + (b[2] - a[2]) * t,
   ];
+}
+
+function smoothstep(t: number): number {
+  const x = Math.min(Math.max(t, 0), 1);
+  return x * x * (3 - 2 * x);
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -83,6 +101,8 @@ export class PickPlaceController implements Controller {
   private stateTicks = 0;
   private totalTicks = 0;
   private settleTicks = 0;
+  private jamTicks = 0;
+  private recoverRetries = 0;
   private failureReason: string | null = null;
 
   private commandedJoints: number[] = [];
@@ -97,8 +117,15 @@ export class PickPlaceController implements Controller {
   private segStart: Vec3 = [0, 0, 0];
   private segEnd: Vec3 = [0, 0, 0];
   private segProgress = 1;
-  private segSpeed = SLOW_CARTESIAN_SPEED;
+  private segSpeed = DESCEND_LIFT_SPEED;
   private segAlignCubeYaw: number | undefined = undefined;
+
+  // Slip tracking during LIFT_CUBE -> MOVE_TO_BIN -> LOWER_TO_BIN
+  private graspRefDist = 0;
+  private graspRefDz = 0;
+  private maxSlipMm = 0;
+  private maxDownwardSlipMm = 0;
+  private droppedDuringCarry = false;
 
   constructor(ik: YamIK, homeJoints: number[]) {
     this.ik = ik;
@@ -113,6 +140,11 @@ export class PickPlaceController implements Controller {
     this.stateTicks = 0;
     this.totalTicks = 0;
     this.settleTicks = 0;
+    this.jamTicks = 0;
+    this.recoverRetries = 0;
+    this.maxSlipMm = 0;
+    this.maxDownwardSlipMm = 0;
+    this.droppedDuringCarry = false;
   }
 
   public reset(): void {
@@ -122,6 +154,11 @@ export class PickPlaceController implements Controller {
     this.stateTicks = 0;
     this.totalTicks = 0;
     this.settleTicks = 0;
+    this.jamTicks = 0;
+    this.recoverRetries = 0;
+    this.maxSlipMm = 0;
+    this.maxDownwardSlipMm = 0;
+    this.droppedDuringCarry = false;
     this.commandedJoints = [...this.homeJoints];
     this.targetJoints = [...this.homeJoints];
     this.gripperTarget = GRIPPER_OPEN;
@@ -141,7 +178,27 @@ export class PickPlaceController implements Controller {
       stateTimeoutS: STATE_TIMEOUTS_S[this.state],
       totalElapsedS: this.totalTicks / CONTROL_HZ,
       failureReason: this.failureReason,
+      grasp: {
+        maxSlipMm: this.maxSlipMm,
+        maxDownwardSlipMm: this.maxDownwardSlipMm,
+        droppedDuringCarry: this.droppedDuringCarry,
+      },
     };
+  }
+
+  private updateCarrySlip(simState: SimState): void {
+    const curDist = dist3(simState.cubePosition, simState.eePosition);
+    const curDz = simState.cubePosition[2] - simState.eePosition[2];
+    const radialDriftMm = Math.abs(curDist - this.graspRefDist) * 1000;
+    const downwardSlipMm = Math.max(0, (this.graspRefDz - curDz) * 1000);
+    const totalSlipMm = Math.hypot(radialDriftMm, downwardSlipMm);
+
+    this.maxDownwardSlipMm = Math.max(this.maxDownwardSlipMm, downwardSlipMm);
+    this.maxSlipMm = Math.max(this.maxSlipMm, totalSlipMm);
+
+    if (curDist > 0.045 || downwardSlipMm > 25) {
+      this.droppedDuringCarry = true;
+    }
   }
 
   private transition(next: PickPlaceState, simState: SimState): void {
@@ -149,20 +206,37 @@ export class PickPlaceController implements Controller {
     this.state = next;
     this.stateTicks = 0;
     this.settleTicks = 0;
+    this.jamTicks = 0;
     console.log(
       `[PickPlace] ${prev} -> ${next} (run t=${(this.totalTicks / CONTROL_HZ).toFixed(2)}s)`
     );
 
     switch (next) {
-      case 'OPEN_GRIPPER':
+      case 'OPEN_GRIPPER': {
+        const check = validateCubePlacement(
+          simState.cubePosition[0],
+          simState.cubePosition[1]
+        );
+        if (!check.valid) {
+          this.fail(`Cube outside pick zone (${check.reason})`);
+          return;
+        }
         this.gripperTarget = GRIPPER_OPEN;
         this.targetJoints = [...this.commandedJoints];
         break;
+      }
 
       case 'APPROACH_CUBE': {
         this.pickXY = [simState.cubePosition[0], simState.cubePosition[1]];
         this.pickYaw = simState.cubeYaw;
         this.binXY = [simState.binPosition[0], simState.binPosition[1]];
+
+        const check = validateCubePlacement(this.pickXY[0], this.pickXY[1]);
+        if (!check.valid) {
+          this.fail(`Cube outside pick zone (${check.reason})`);
+          return;
+        }
+
         this.gripperTarget = GRIPPER_OPEN;
         const approachPos: Vec3 = [this.pickXY[0], this.pickXY[1], APPROACH_Z];
         const sol = this.ik.solve(approachPos, {
@@ -188,23 +262,40 @@ export class PickPlaceController implements Controller {
         this.startCartesianSegment(
           [this.pickXY[0], this.pickXY[1], APPROACH_Z],
           [this.pickXY[0], this.pickXY[1], GRASP_Z],
-          SLOW_CARTESIAN_SPEED,
+          DESCEND_LIFT_SPEED,
           this.pickYaw
         );
         break;
 
+      case 'RECOVER_RETREAT':
+        this.gripperTarget = GRIPPER_OPEN;
+        this.startCartesianSegment(
+          [
+            simState.eePosition[0],
+            simState.eePosition[1],
+            simState.eePosition[2],
+          ],
+          [simState.eePosition[0], simState.eePosition[1], APPROACH_Z],
+          DESCEND_LIFT_SPEED
+        );
+        break;
+
       case 'CLOSE_GRIPPER':
-        this.gripperTarget = GRIPPER_CLOSE;
         this.targetJoints = [...this.commandedJoints];
         break;
 
       case 'LIFT_CUBE':
         this.gripperTarget = GRIPPER_CLOSE;
         this.graspJoint6 = this.commandedJoints[5];
+        this.graspRefDist = dist3(simState.cubePosition, simState.eePosition);
+        this.graspRefDz = simState.cubePosition[2] - simState.eePosition[2];
+        this.maxSlipMm = 0;
+        this.maxDownwardSlipMm = 0;
+        this.droppedDuringCarry = false;
         this.startCartesianSegment(
           [this.pickXY[0], this.pickXY[1], GRASP_Z],
           [this.pickXY[0], this.pickXY[1], LIFT_Z],
-          SLOW_CARTESIAN_SPEED
+          DESCEND_LIFT_SPEED
         );
         break;
 
@@ -213,7 +304,7 @@ export class PickPlaceController implements Controller {
         this.startCartesianSegment(
           [this.pickXY[0], this.pickXY[1], LIFT_Z],
           [this.binXY[0], this.binXY[1], LIFT_Z],
-          TRANSIT_CARTESIAN_SPEED
+          TRANSIT_SPEED
         );
         break;
 
@@ -222,7 +313,7 @@ export class PickPlaceController implements Controller {
         this.startCartesianSegment(
           [this.binXY[0], this.binXY[1], LIFT_Z],
           [this.binXY[0], this.binXY[1], DROP_Z],
-          SLOW_CARTESIAN_SPEED
+          DESCEND_LIFT_SPEED
         );
         break;
 
@@ -236,7 +327,7 @@ export class PickPlaceController implements Controller {
         this.startCartesianSegment(
           [this.binXY[0], this.binXY[1], DROP_Z],
           [this.binXY[0], this.binXY[1], LIFT_Z],
-          TRANSIT_CARTESIAN_SPEED
+          TRANSIT_SPEED
         );
         break;
 
@@ -291,7 +382,8 @@ export class PickPlaceController implements Controller {
       segLength > 1e-5 ? this.segSpeed / CONTROL_HZ / segLength : 1;
     this.segProgress = Math.min(1, this.segProgress + deltaProgress);
 
-    const waypoint = lerp3(this.segStart, this.segEnd, this.segProgress);
+    const eased = smoothstep(this.segProgress);
+    const waypoint = lerp3(this.segStart, this.segEnd, eased);
     const sol = this.ik.solve(waypoint, {
       initialJoints: this.commandedJoints,
       alignCubeYaw: this.segAlignCubeYaw,
@@ -345,7 +437,9 @@ export class PickPlaceController implements Controller {
         const remaining = this.stepJointRamp();
         const posErr = dist3(state.eePosition, this.segEnd);
         const tiltDeg = computeDownwardTiltDeg(state.eeZAxis);
-        if (remaining < 1e-3 && posErr < 0.012 && tiltDeg < 3.5) {
+        // Never descend unless the gripper is verified open
+        const gripperOpen = state.gripperPosition >= GRIPPER_OPEN_THRESHOLD;
+        if (remaining < 1e-3 && posErr < 0.012 && tiltDeg < 3.5 && gripperOpen) {
           this.settleTicks += 1;
           if (this.settleTicks >= SETTLE_TICKS) {
             this.transition('DESCEND_TO_CUBE', state);
@@ -357,6 +451,22 @@ export class PickPlaceController implements Controller {
       }
 
       case 'DESCEND_TO_CUBE': {
+        // Detect if an obstacle forced the fingers closed; retreat and re-open instead of pushing the cube
+        if (state.gripperPosition < GRIPPER_JAM_THRESHOLD) {
+          this.jamTicks += 1;
+          if (this.jamTicks >= 3) {
+            if (this.recoverRetries < MAX_RECOVER_RETRIES) {
+              this.recoverRetries += 1;
+              this.transition('RECOVER_RETREAT', state);
+            } else {
+              this.fail('Gripper obstructed during descend');
+            }
+            break;
+          }
+        } else {
+          this.jamTicks = 0;
+        }
+
         this.stepCartesianMove();
         const posErr = dist3(state.eePosition, this.segEnd);
         if (this.segProgress >= 1 && posErr < 0.010) {
@@ -370,14 +480,36 @@ export class PickPlaceController implements Controller {
         break;
       }
 
-      case 'CLOSE_GRIPPER':
+      case 'RECOVER_RETREAT': {
+        this.stepCartesianMove();
+        const posErr = dist3(state.eePosition, this.segEnd);
+        if (
+          this.segProgress >= 1 &&
+          posErr < 0.014 &&
+          state.gripperPosition >= GRIPPER_OPEN_THRESHOLD
+        ) {
+          this.settleTicks += 1;
+          if (this.settleTicks >= SETTLE_TICKS) {
+            this.transition('APPROACH_CUBE', state);
+          }
+        } else {
+          this.settleTicks = 0;
+        }
+        break;
+      }
+
+      case 'CLOSE_GRIPPER': {
+        const ramp = Math.min(1, this.stateTicks / CLOSE_RAMP_TICKS);
+        this.gripperTarget = GRIPPER_OPEN + (GRIPPER_CLOSE - GRIPPER_OPEN) * ramp;
         if (this.stateTicks >= CLOSE_HOLD_TICKS) {
           this.transition('LIFT_CUBE', state);
         }
         break;
+      }
 
       case 'LIFT_CUBE': {
         this.stepCartesianMove();
+        this.updateCarrySlip(state);
         const posErr = dist3(state.eePosition, this.segEnd);
         if (this.segProgress >= 1 && posErr < 0.014) {
           this.settleTicks += 1;
@@ -392,6 +524,7 @@ export class PickPlaceController implements Controller {
 
       case 'MOVE_TO_BIN': {
         this.stepCartesianMove();
+        this.updateCarrySlip(state);
         const posErr = dist3(state.eePosition, this.segEnd);
         if (this.segProgress >= 1 && posErr < 0.014) {
           this.settleTicks += 1;
@@ -406,6 +539,7 @@ export class PickPlaceController implements Controller {
 
       case 'LOWER_TO_BIN': {
         this.stepCartesianMove();
+        this.updateCarrySlip(state);
         const posErr = dist3(state.eePosition, this.segEnd);
         if (this.segProgress >= 1 && posErr < 0.014) {
           this.settleTicks += 1;
