@@ -182,3 +182,63 @@ body,
   font-size: 11px;
   color: #c9d6e6;
 }
+
+.btn-pick {
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(53, 208, 127, 0.55);
+  background: #1f8a52;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-pick:hover {
+  background: #27a362;
+}
+
+.btn-full {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.fsm-status {
+  margin-bottom: 10px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.fsm-idle {
+  background: rgba(255, 255, 255, 0.05);
+  color: #b7c4d6;
+}
+
+.fsm-running {
+  background: rgba(43, 92, 184, 0.28);
+  border-color: rgba(91, 157, 255, 0.45);
+  color: #a9ceff;
+}
+
+.fsm-done {
+  background: rgba(31, 138, 82, 0.28);
+  border-color: rgba(53, 208, 127, 0.5);
+  color: #6ef0ab;
+}
+
+.fsm-timeout {
+  background: rgba(217, 56, 56, 0.28);
+  border-color: rgba(255, 107, 107, 0.55);
+  color: #ff9c9c;
+}
+
+.hud-state {
+  margin-top: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 700;
+}

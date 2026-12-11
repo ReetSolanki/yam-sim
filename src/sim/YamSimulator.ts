@@ -1,4 +1,10 @@
-import type { ControlCommand, Controller, SimState, Vec3 } from '../control/types';
+import {
+  GRASP_TCP_LOCAL_OFFSET,
+  type ControlCommand,
+  type Controller,
+  type SimState,
+  type Vec3,
+} from '../control/types';
 import type { LoadedSimulation, MujocoData, MujocoModel, MujocoModule } from './mujocoLoader';
 import { CUBE_DROP_Z } from './workspace';
 
@@ -31,6 +37,7 @@ export class YamSimulator {
   private readonly homeKeyId: number;
   private readonly cubeQposAdr: number;
   private readonly cubeDofAdr: number;
+  private readonly binBodyId: number;
   private simTime = 0;
   private physicsAccumulator = 0;
   private nextControlTime = 0;
@@ -58,6 +65,15 @@ export class YamSimulator {
     }
     this.cubeQposAdr = this.model.jnt_qposadr[cubeJointId] as number;
     this.cubeDofAdr = this.model.jnt_dofadr[cubeJointId] as number;
+
+    this.binBodyId = this.mujoco.mj_name2id(
+      this.model,
+      this.mujoco.mjtObj.mjOBJ_BODY.value,
+      'bin'
+    );
+    if (this.binBodyId < 0) {
+      throw new Error('Missing bin body in scene MJCF');
+    }
 
     this.graspSiteId = this.mujoco.mj_name2id(
       this.model,
@@ -127,6 +143,15 @@ export class YamSimulator {
     };
   }
 
+  public getAppliedCommand(): ControlCommand {
+    return {
+      jointTargets: this.armActuators.map(
+        (a) => this.data.ctrl[a.index] as number
+      ),
+      gripperTarget: this.data.ctrl[this.gripperActuator.index] as number,
+    };
+  }
+
   public resetToHome(): ControlCommand {
     if (this.homeKeyId >= 0) {
       this.mujoco.mj_resetDataKeyframe(this.model, this.data, this.homeKeyId);
@@ -172,21 +197,46 @@ export class YamSimulator {
     ];
   }
 
+  public getCubeYaw(): number {
+    const adr = this.cubeQposAdr;
+    const w = this.data.qpos[adr + 3] as number;
+    const x = this.data.qpos[adr + 4] as number;
+    const y = this.data.qpos[adr + 5] as number;
+    const z = this.data.qpos[adr + 6] as number;
+    return Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+  }
+
+  public getBinPosition(): Vec3 {
+    const adr = this.binBodyId * 3;
+    return [
+      this.data.xpos[adr + 0] as number,
+      this.data.xpos[adr + 1] as number,
+      this.data.xpos[adr + 2] as number,
+    ];
+  }
+
   public getEndEffectorPose(): { position: Vec3; zAxis: Vec3 } {
     const p = this.graspSiteId * 3;
     const m = this.graspSiteId * 9;
+    const [ox, oy, oz] = GRASP_TCP_LOCAL_OFFSET;
+
+    const m0 = this.data.site_xmat[m + 0] as number;
+    const m1 = this.data.site_xmat[m + 1] as number;
+    const m2 = this.data.site_xmat[m + 2] as number;
+    const m3 = this.data.site_xmat[m + 3] as number;
+    const m4 = this.data.site_xmat[m + 4] as number;
+    const m5 = this.data.site_xmat[m + 5] as number;
+    const m6 = this.data.site_xmat[m + 6] as number;
+    const m7 = this.data.site_xmat[m + 7] as number;
+    const m8 = this.data.site_xmat[m + 8] as number;
+
     return {
       position: [
-        this.data.site_xpos[p + 0] as number,
-        this.data.site_xpos[p + 1] as number,
-        this.data.site_xpos[p + 2] as number,
+        (this.data.site_xpos[p + 0] as number) + m0 * ox + m1 * oy + m2 * oz,
+        (this.data.site_xpos[p + 1] as number) + m3 * ox + m4 * oy + m5 * oz,
+        (this.data.site_xpos[p + 2] as number) + m6 * ox + m7 * oy + m8 * oz,
       ],
-      // Column 2 of row-major 3x3 site_xmat = local +Z axis in world frame
-      zAxis: [
-        this.data.site_xmat[m + 2] as number,
-        this.data.site_xmat[m + 5] as number,
-        this.data.site_xmat[m + 8] as number,
-      ],
+      zAxis: [m2, m5, m8],
     };
   }
 
@@ -199,6 +249,8 @@ export class YamSimulator {
       ),
       gripperPosition: this.data.qpos[this.gripperActuator.qposAdr] as number,
       cubePosition: this.getCubePosition(),
+      cubeYaw: this.getCubeYaw(),
+      binPosition: this.getBinPosition(),
       eePosition: ee.position,
       eeZAxis: ee.zAxis,
     };

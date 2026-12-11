@@ -11,7 +11,7 @@ export const WORKSPACE = {
   },
   reach: {
     minRadius: 0.18,
-    maxRadius: 0.46,
+    maxRadius: 0.38,
     minX: 0.08,
   },
   bin: {

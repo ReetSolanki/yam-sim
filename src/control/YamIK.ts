@@ -1,29 +1,29 @@
 import * as THREE from 'three';
-import type { Vec3 } from './types';
+import { GRASP_TCP_LOCAL_OFFSET, type Vec3 } from './types';
 import type { ActuatorInfo } from '../sim/YamSimulator';
 import type { MujocoData, MujocoModel, MujocoModule } from '../sim/mujocoLoader';
 
 export interface IKOptions {
   initialJoints?: number[];
-  yaw?: number;           // optional desired yaw around world Z (rad)
-  enforceYaw?: boolean;   // if false, only enforce pointing straight down + keep joint6 centered
+  alignCubeYaw?: number;   // align finger opening axis parallel to cube faces (nearest 90 deg)
+  preferredJoint6?: number; // soft joint6 bias when alignCubeYaw is not set (defaults to 0)
   maxIterations?: number;
-  posTolerance?: number;  // meters
+  posTolerance?: number;   // meters
   tiltToleranceDeg?: number;
 }
 
 export interface IKResult {
   joints: number[];
   converged: boolean;
-  posError: number;       // meters
-  tiltDeg: number;        // degrees from world -Z
+  posError: number;        // meters
+  tiltDeg: number;         // degrees from world -Z
   iterations: number;
   achievedPos: Vec3;
 }
 
 interface SitePose {
   pos: Vec3;
-  rot: number[];          // row-major 3x3
+  rot: number[];           // row-major 3x3
   zAxis: Vec3;
 }
 
@@ -32,25 +32,25 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 export function computeDownwardTiltDeg(zAxis: Vec3): number {
-  // Pointing straight down = local +Z aligned with world (0, 0, -1)
   const dot = clamp(-zAxis[2], -1, 1);
   return (Math.acos(dot) * 180) / Math.PI;
 }
 
-function buildDownwardRotation(yaw: number): number[] {
-  const c = Math.cos(yaw);
-  const s = Math.sin(yaw);
-  // Columns: +X = (c, s, 0), +Y = (s, -c, 0), +Z = (0, 0, -1) -> det = +1
+function buildDownwardRotationForOpeningAxis(phi: number): number[] {
+  const c = Math.cos(phi);
+  const s = Math.sin(phi);
+  // grasp_site columns in world frame:
+  // +Y (finger opening axis) = (c, s, 0)
+  // +Z (pointing down)       = (0, 0, -1)
+  // +X = Y x Z               = (-s, c, 0)  -> right-handed det = +1
   return [
-    c, s, 0,
-    s, -c, 0,
-    0, 0, -1,
+    -s, c, 0,
+     c, s, 0,
+     0, 0, -1,
   ];
 }
 
 function downwardAxisAngleXY(zCur: Vec3): [number, number] {
-  // World rotation vector mapping zCur -> zDes = (0, 0, -1):
-  // zCur x (0, 0, -1) = (-zCur_y, zCur_x, 0)
   const cx = -zCur[1];
   const cy = zCur[0];
   const sinAngle = Math.hypot(cx, cy);
@@ -151,11 +151,12 @@ export class YamIK {
       this.scratchData.site_xmat[m + 8] as number,
     ];
 
+    const [ox, oy, oz] = GRASP_TCP_LOCAL_OFFSET;
     return {
       pos: [
-        this.scratchData.site_xpos[p + 0] as number,
-        this.scratchData.site_xpos[p + 1] as number,
-        this.scratchData.site_xpos[p + 2] as number,
+        (this.scratchData.site_xpos[p + 0] as number) + rot[0] * ox + rot[1] * oy + rot[2] * oz,
+        (this.scratchData.site_xpos[p + 1] as number) + rot[3] * ox + rot[4] * oy + rot[5] * oz,
+        (this.scratchData.site_xpos[p + 2] as number) + rot[6] * ox + rot[7] * oy + rot[8] * oz,
       ],
       rot,
       zAxis: [rot[2], rot[5], rot[8]],
@@ -212,7 +213,8 @@ export class YamIK {
     targetPos: Vec3,
     targetRot: number[] | null,
     wTilt: number,
-    wYaw: number
+    wYaw: number,
+    preferredJoint6: number
   ): number[] {
     if (targetRot) {
       const rotErr = this.rotationErrorWorld(targetRot, pose.rot);
@@ -233,8 +235,7 @@ export class YamIK {
       targetPos[2] - pose.pos[2],
       wTilt * tx,
       wTilt * ty,
-      // Softly center joint6 near 0 so it never drifts into its +/-2.09 rad stops
-      0.03 * -q[5],
+      0.03 * (preferredJoint6 - q[5]),
     ];
   }
 
@@ -244,6 +245,7 @@ export class YamIK {
     seed: number[],
     wTilt: number,
     wYaw: number,
+    preferredJoint6: number,
     maxIterations: number,
     posTol: number,
     tiltTolDeg: number
@@ -252,7 +254,7 @@ export class YamIK {
     const maxStep = 0.35;
     let q = this.clampJoints(seed);
     let pose = this.forwardKinematics(q);
-    let r = this.computeResidual(q, pose, targetPos, targetRot, wTilt, wYaw);
+    let r = this.computeResidual(q, pose, targetPos, targetRot, wTilt, wYaw, preferredJoint6);
     let cost = 0.5 * r.reduce((acc, v) => acc + v * v, 0);
     let lambda = 1e-3;
     let iterations = 0;
@@ -265,7 +267,9 @@ export class YamIK {
         targetPos[2] - pose.pos[2]
       );
       const tiltDeg = computeDownwardTiltDeg(pose.zAxis);
-      if (posErr < posTol && tiltDeg < tiltTolDeg) {
+      const yawErrOk = !targetRot || Math.abs(r[5]) < wYaw * 0.02;
+
+      if (posErr < posTol && tiltDeg < tiltTolDeg && yawErrOk) {
         return {
           joints: q,
           converged: true,
@@ -284,7 +288,15 @@ export class YamIK {
         qPert[j] = q[j] + step;
 
         const pertPose = this.forwardKinematics(qPert);
-        const rPert = this.computeResidual(qPert, pertPose, targetPos, targetRot, wTilt, wYaw);
+        const rPert = this.computeResidual(
+          qPert,
+          pertPose,
+          targetPos,
+          targetRot,
+          wTilt,
+          wYaw,
+          preferredJoint6
+        );
         for (let i = 0; i < 6; i++) {
           J[i][j] = (rPert[i] - r[i]) / step;
         }
@@ -323,7 +335,15 @@ export class YamIK {
       );
 
       const candPose = this.forwardKinematics(qCand);
-      const rCand = this.computeResidual(qCand, candPose, targetPos, targetRot, wTilt, wYaw);
+      const rCand = this.computeResidual(
+        qCand,
+        candPose,
+        targetPos,
+        targetRot,
+        wTilt,
+        wYaw,
+        preferredJoint6
+      );
       const candCost = 0.5 * rCand.reduce((acc, v) => acc + v * v, 0);
 
       if (candCost < cost) {
@@ -356,25 +376,32 @@ export class YamIK {
   public solve(targetPos: Vec3, options: IKOptions = {}): IKResult {
     const wTilt = 0.35;
     const wYaw = 0.25;
+    const preferredJoint6 = options.preferredJoint6 ?? 0;
     const maxIterations = options.maxIterations ?? 80;
     const posTol = options.posTolerance ?? 0.0005;
     const tiltTolDeg = options.tiltToleranceDeg ?? 0.5;
-    const targetRot =
-      options.enforceYaw && options.yaw !== undefined
-        ? buildDownwardRotation(options.yaw)
-        : null;
-
     const baseYaw = Math.atan2(targetPos[1], targetPos[0]);
+
+    let targetRot: number[] | null = null;
+    if (options.alignCubeYaw !== undefined) {
+      // Find the natural finger-opening direction at joint6 = 0 for this azimuth,
+      // then snap to the nearest cube face normal (cubeYaw + k * pi/2) so |joint6| <= 45 deg.
+      const naturalPose = this.forwardKinematics([baseYaw, 1.55, 1.45, -1.47, 0, 0]);
+      const naturalPhi = Math.atan2(naturalPose.rot[4], naturalPose.rot[1]);
+      const k = Math.round((naturalPhi - options.alignCubeYaw) / (Math.PI / 2));
+      const alignedPhi = options.alignCubeYaw + k * (Math.PI / 2);
+      targetRot = buildDownwardRotationForOpeningAxis(alignedPhi);
+    }
+
     const seeds: number[][] = [];
     if (options.initialJoints) {
       seeds.push(options.initialJoints);
     }
-    // Seeds stay inside the valid j2 >= j3 downward-pointing branch with joint6 = 0
     seeds.push(
-      [baseYaw, 1.55, 1.45, -1.47, 0, 0],
-      [baseYaw, 1.90, 1.30, -0.97, 0, 0],
-      [baseYaw, 2.25, 1.15, -0.47, 0, 0],
-      [baseYaw, 1.35, 1.05, -1.27, 0, 0]
+      [baseYaw, 1.55, 1.45, -1.47, 0, preferredJoint6],
+      [baseYaw, 1.90, 1.30, -0.97, 0, preferredJoint6],
+      [baseYaw, 2.25, 1.15, -0.47, 0, preferredJoint6],
+      [baseYaw, 1.35, 1.05, -1.27, 0, preferredJoint6]
     );
 
     let best: IKResult | null = null;
@@ -385,6 +412,7 @@ export class YamIK {
         seed,
         wTilt,
         wYaw,
+        preferredJoint6,
         maxIterations,
         posTol,
         tiltTolDeg

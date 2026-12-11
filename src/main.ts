@@ -6,6 +6,7 @@ import type { Controller } from './control/types';
 import { ManualController } from './control/ManualController';
 import { computeDownwardTiltDeg, YamIK } from './control/YamIK';
 import { IKTestController } from './control/IKTestController';
+import { PickPlaceController } from './control/PickPlaceController';
 import { MujocoRenderer } from './render/MujocoRenderer';
 import { ControlPanel } from './ui/ControlPanel';
 
@@ -37,6 +38,7 @@ async function init(): Promise<void> {
 
     const ik = new YamIK(sim.mujoco, sim.model, sim.armActuators, sim.graspSiteId);
     const ikTestController = new IKTestController(ik);
+    const pickPlaceController = new PickPlaceController(ik, homeCmd.jointTargets);
     let activeController: Controller = manualController;
 
     const renderer = new MujocoRenderer(viewport, sim.mujoco, sim.model);
@@ -46,9 +48,11 @@ async function init(): Promise<void> {
         jointTargets: sim.getState().jointPositions,
         gripperTarget: sim.getState().gripperPosition,
       };
+      pickPlaceController.reset();
       activeController = manualController;
       manualController.setCommand(targetCmd);
       panel.setTargets(targetCmd);
+      panel.setFSMStatus(pickPlaceController.getStatus());
       renderer.setIKMarkers([]);
     };
 
@@ -81,10 +85,17 @@ async function init(): Promise<void> {
           switchToManual(sim.dropCubeAt(0.28, 0.24, 0.18));
         },
         onRunIKTest: () => {
+          pickPlaceController.reset();
+          panel.setFSMStatus(pickPlaceController.getStatus());
           sim.resetToHome();
           ikTestController.start(sim.getState().jointPositions);
           activeController = ikTestController;
           renderer.setIKMarkers(ikTestController.getMarkers());
+        },
+        onRunPickPlace: () => {
+          renderer.setIKMarkers([]);
+          pickPlaceController.start();
+          activeController = pickPlaceController;
         },
         onManualMode: () => {
           switchToManual();
@@ -93,7 +104,7 @@ async function init(): Promise<void> {
     );
 
     let notice: HudNotice = {
-      text: 'Click "Run 10-Pt IK Test" to verify IK reach & downward pose',
+      text: 'Click inside the green zone to place the cube, then click "Pick & Place"',
       isError: false,
       expiresAt: Number.POSITIVE_INFINITY,
     };
@@ -101,6 +112,9 @@ async function init(): Promise<void> {
     renderer.setTableClickHandler((x, y) => {
       const check = validateCubePlacement(x, y);
       if (check.valid) {
+        if (activeController === pickPlaceController && pickPlaceController.isRunning()) {
+          switchToManual();
+        }
         sim.placeCubeAt(x, y);
         const msg = `Placed cube at (${x.toFixed(3)}, ${y.toFixed(3)}) m`;
         notice = { text: msg, isError: false, expiresAt: performance.now() + 3000 };
@@ -123,26 +137,53 @@ async function init(): Promise<void> {
 
       const state = sim.getState();
       panel.updateActuals(state);
+      if (activeController !== manualController) {
+        panel.setTargets(sim.getAppliedCommand());
+      }
       renderer.updateTcpMarker(state.eePosition, state.eeZAxis);
 
       if (activeController === ikTestController) {
         renderer.setIKMarkers(ikTestController.getMarkers());
         panel.setIKStatus(ikTestController.getSummaryText());
+      } else if (activeController === pickPlaceController) {
+        panel.setFSMStatus(pickPlaceController.getStatus());
       }
 
       if (hud) {
         const rate =
           state.time > 0.25 ? sim.getControlTickCount() / state.time : CONTROL_HZ;
-        const [ex, ey, ez] = state.eePosition;
+        const [cx, cy, cz] = state.cubePosition;
         const tiltDeg = computeDownwardTiltDeg(state.eeZAxis);
+        const fsm = pickPlaceController.getStatus();
+
+        const stateColor =
+          fsm.state === 'DONE'
+            ? '#6ef0ab'
+            : fsm.state === 'TIMEOUT'
+              ? '#ff7875'
+              : activeController === pickPlaceController
+                ? '#82b8ff'
+                : '#b7c4d6';
+
+        const stateLine =
+          activeController === pickPlaceController
+            ? `<div class="hud-state" style="color:${stateColor}">STATE: ${fsm.state}` +
+              (fsm.stateTimeoutS > 0
+                ? ` (${fsm.stateElapsedS.toFixed(1)}s / ${fsm.stateTimeoutS.toFixed(1)}s)`
+                : ` (total ${fsm.totalElapsedS.toFixed(1)}s)`) +
+              (fsm.failureReason ? ` — ${fsm.failureReason}` : '') +
+              `</div>`
+            : '';
+
         const activeNotice = now < notice.expiresAt ? notice : null;
         const statusHtml = activeNotice
           ? `<div class="hud-status ${activeNotice.isError ? 'hud-error' : 'hud-ok'}">${activeNotice.text}</div>`
           : '';
+
         hud.innerHTML =
           `<div>Ctrl: ${rate.toFixed(1)} Hz (${activeController.name}) • ` +
-          `TCP: (${ex.toFixed(3)}, ${ey.toFixed(3)}, ${ez.toFixed(3)}) m • ` +
-          `Tilt: ${tiltDeg.toFixed(1)}°</div>${statusHtml}`;
+          `Cube: (${cx.toFixed(3)}, ${cy.toFixed(3)}, ${cz.toFixed(3)}) m • ` +
+          `Tilt: ${tiltDeg.toFixed(1)}°</div>${stateLine}${statusHtml}`;
       }
 
       renderer.sync(sim.data);

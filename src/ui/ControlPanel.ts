@@ -1,4 +1,5 @@
 import type { ControlCommand, SimState } from '../control/types';
+import type { PickPlaceStatus } from '../control/PickPlaceController';
 import type { ActuatorInfo } from '../sim/YamSimulator';
 
 interface SliderRow {
@@ -14,12 +15,14 @@ export interface ControlPanelCallbacks {
   onDropTable: () => void;
   onDropBin: () => void;
   onRunIKTest: () => void;
+  onRunPickPlace: () => void;
   onManualMode: () => void;
 }
 
 export class ControlPanel {
   private readonly jointRows: SliderRow[] = [];
   private readonly gripperRow: SliderRow;
+  private readonly fsmStatusEl: HTMLDivElement;
   private readonly ikStatusEl: HTMLDivElement;
 
   constructor(
@@ -41,34 +44,39 @@ export class ControlPanel {
       .addEventListener('click', () => callbacks.onResetHome());
     container.appendChild(header);
 
-    const ikRow = document.createElement('div');
-    ikRow.className = 'panel-actions';
-    ikRow.innerHTML = `
-      <button type="button" class="btn-primary" data-action="ik-test">Run 10-Pt IK Test</button>
+    const mainRow = document.createElement('div');
+    mainRow.className = 'panel-actions';
+    mainRow.innerHTML = `
+      <button type="button" class="btn-pick" data-action="pick-place">Pick &amp; Place</button>
       <button type="button" class="btn-action" data-action="manual">Manual Sliders</button>
     `;
-    (ikRow.querySelector('[data-action="ik-test"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onRunIKTest());
-    (ikRow.querySelector('[data-action="manual"]') as HTMLButtonElement)
+    (mainRow.querySelector('[data-action="pick-place"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onRunPickPlace());
+    (mainRow.querySelector('[data-action="manual"]') as HTMLButtonElement)
       .addEventListener('click', () => callbacks.onManualMode());
-    container.appendChild(ikRow);
+    container.appendChild(mainRow);
+
+    this.fsmStatusEl = document.createElement('div');
+    this.fsmStatusEl.className = 'fsm-status fsm-idle';
+    this.fsmStatusEl.textContent = 'State: IDLE';
+    container.appendChild(this.fsmStatusEl);
+
+    const toolsRow = document.createElement('div');
+    toolsRow.className = 'panel-actions';
+    toolsRow.innerHTML = `
+      <button type="button" class="btn-primary" data-action="ik-test">10-Pt IK Test</button>
+      <button type="button" class="btn-action" data-action="table">Reset Cube</button>
+    `;
+    (toolsRow.querySelector('[data-action="ik-test"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onRunIKTest());
+    (toolsRow.querySelector('[data-action="table"]') as HTMLButtonElement)
+      .addEventListener('click', () => callbacks.onDropTable());
+    container.appendChild(toolsRow);
 
     this.ikStatusEl = document.createElement('div');
     this.ikStatusEl.className = 'ik-status';
     this.ikStatusEl.textContent = 'IK Test: Ready';
     container.appendChild(this.ikStatusEl);
-
-    const dropRow = document.createElement('div');
-    dropRow.className = 'panel-actions';
-    dropRow.innerHTML = `
-      <button type="button" class="btn-action" data-action="table">Drop on Table</button>
-      <button type="button" class="btn-action" data-action="bin">Drop in Bin</button>
-    `;
-    (dropRow.querySelector('[data-action="table"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onDropTable());
-    (dropRow.querySelector('[data-action="bin"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onDropBin());
-    container.appendChild(dropRow);
 
     const jointsGroup = document.createElement('div');
     jointsGroup.className = 'panel-group';
@@ -103,6 +111,14 @@ export class ControlPanel {
     );
     this.gripperRow = gripperRow.controls;
     container.appendChild(gripperRow.element);
+
+    // Keep drop-bin helper accessible at the bottom for quick testing
+    const binBtn = document.createElement('button');
+    binBtn.type = 'button';
+    binBtn.className = 'btn-action btn-full';
+    binBtn.textContent = 'Drop Cube in Bin';
+    binBtn.addEventListener('click', () => callbacks.onDropBin());
+    container.appendChild(binBtn);
   }
 
   private createSliderRow(
@@ -161,6 +177,25 @@ export class ControlPanel {
       element: wrapper,
       controls: { input, targetEl, actualEl },
     };
+  }
+
+  public setFSMStatus(status: PickPlaceStatus): void {
+    let cls = 'fsm-running';
+    if (status.state === 'IDLE') cls = 'fsm-idle';
+    else if (status.state === 'DONE') cls = 'fsm-done';
+    else if (status.state === 'TIMEOUT') cls = 'fsm-timeout';
+
+    this.fsmStatusEl.className = `fsm-status ${cls}`;
+    if (status.state === 'TIMEOUT' && status.failureReason) {
+      this.fsmStatusEl.textContent = `TIMEOUT: ${status.failureReason}`;
+    } else if (status.state === 'DONE') {
+      this.fsmStatusEl.textContent = `State: DONE (${status.totalElapsedS.toFixed(1)}s)`;
+    } else if (status.state === 'IDLE') {
+      this.fsmStatusEl.textContent = 'State: IDLE';
+    } else {
+      this.fsmStatusEl.textContent =
+        `State: ${status.state} (${status.stateElapsedS.toFixed(1)}/${status.stateTimeoutS.toFixed(1)}s)`;
+    }
   }
 
   public setIKStatus(text: string): void {
