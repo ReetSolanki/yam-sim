@@ -1,0 +1,62 @@
+<mujoco model="yam_pick_place">
+  <compiler angle="radian"/>
+  <option integrator="implicitfast" timestep="0.002"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="140" elevation="-20"/>
+  </visual>
+
+  <asset>
+    <model name="yam" file="yam.xml"/>
+
+    <material name="table_surface" rgba="0.76 0.72 0.65 1"/>
+    <material name="table_leg" rgba="0.22 0.24 0.28 1"/>
+    <material name="cube_mat" rgba="0.90 0.32 0.20 1"/>
+    <material name="bin_wall_mat" rgba="0.24 0.46 0.74 1"/>
+    <material name="bin_floor_mat" rgba="0.18 0.36 0.60 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.3 0.0 1.6" dir="0 0 -1" directional="true"/>
+    <geom name="floor" type="plane" pos="0 0 -0.75" size="0 0 0.05" contype="1" conaffinity="1"/>
+
+    <!-- Attach untouched YAM arm at origin (flush on tabletop z = 0) -->
+    <attach model="yam" body="arm" prefix="yam_"/>
+
+    <!-- Workbench table: top surface at z = 0 -->
+    <body name="table" pos="0 0 0">
+      <geom name="table_top" type="box" pos="0.25 0 -0.025" size="0.45 0.50 0.025"
+            material="table_surface" friction="0.8 0.005 0.0001"/>
+      <geom name="table_leg_1" type="box" pos="-0.14 -0.44 -0.40" size="0.025 0.025 0.35" material="table_leg"/>
+      <geom name="table_leg_2" type="box" pos="-0.14  0.44 -0.40" size="0.025 0.025 0.35" material="table_leg"/>
+      <geom name="table_leg_3" type="box" pos=" 0.64 -0.44 -0.40" size="0.025 0.025 0.35" material="table_leg"/>
+      <geom name="table_leg_4" type="box" pos=" 0.64  0.44 -0.40" size="0.025 0.025 0.35" material="table_leg"/>
+    </body>
+
+    <!-- Open bin: 14 cm x 14 cm inner cavity, bottom top at z = 0.008, walls up to z = 0.069 -->
+    <body name="bin" pos="0.28 0.24 0">
+      <geom name="bin_bottom" type="box" pos="0 0 0.004" size="0.080 0.080 0.004"
+            material="bin_floor_mat" friction="0.8 0.005 0.0001"/>
+      <geom name="bin_wall_px" type="box" pos=" 0.075 0 0.0365" size="0.005 0.080 0.0325" material="bin_wall_mat"/>
+      <geom name="bin_wall_nx" type="box" pos="-0.075 0 0.0365" size="0.005 0.080 0.0325" material="bin_wall_mat"/>
+      <geom name="bin_wall_py" type="box" pos="0  0.075 0.0365" size="0.070 0.005 0.0325" material="bin_wall_mat"/>
+      <geom name="bin_wall_ny" type="box" pos="0 -0.075 0.0365" size="0.070 0.005 0.0325" material="bin_wall_mat"/>
+    </body>
+
+    <!-- Dynamic 4 cm cube -->
+    <body name="cube" pos="0.32 -0.05 0.16">
+      <freejoint name="cube_freejoint"/>
+      <geom name="cube_geom" type="box" size="0.02 0.02 0.02" mass="0.05"
+            material="cube_mat" condim="4" friction="1.0 0.01 0.001"
+            solimp="0.95 0.99 0.001" solref="0.005 1"/>
+    </body>
+  </worldbody>
+
+  <keyframe>
+    <key name="home"
+         qpos="0 1.047 1.047 0 0 0 0 0  0.32 -0.05 0.16  1 0 0 0"
+         ctrl="0 1.047 1.047 0 0 0 0"/>
+  </keyframe>
+</mujoco>
