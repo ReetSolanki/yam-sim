@@ -1,8 +1,10 @@
 import './style.css';
 import { loadYamSimulation } from './sim/mujocoLoader';
 import { CONTROL_HZ, YamSimulator } from './sim/YamSimulator';
-import { validateCubePlacement, WORKSPACE } from './sim/workspace';
-import type { Controller, SimState } from './control/types';
+import { validateCubePlacement } from './sim/workspace';
+import { checkPickPlaceSuccess, type SuccessCheckResult } from './sim/evaluation';
+import { downloadJson, RunLogger, type RunLog } from './sim/RunLogger';
+import type { Controller } from './control/types';
 import { ManualController } from './control/ManualController';
 import { computeDownwardTiltDeg, YamIK } from './control/YamIK';
 import { IKTestController } from './control/IKTestController';
@@ -16,45 +18,38 @@ interface HudNotice {
   expiresAt: number;
 }
 
-interface GraspTrialSpec {
-  label: string;
-  x: number;
-  y: number;
+interface BenchmarkSeedRow {
+  seed: number;
+  cubeX: number;
+  cubeY: number;
   yawDeg: number;
-}
-
-interface GraspTrialResult {
-  trial: number;
-  label: string;
-  pos: string;
-  yawDeg: number;
+  fsmState: string;
+  durationS: number;
   maxSlipMm: number;
-  dropSlipMm: number;
-  inBin: boolean;
-  passed: boolean;
-  note: string;
+  success: boolean;
+  reason: string;
 }
 
-const GRASP_STRESS_TRIALS: GraspTrialSpec[] = [
-  { label: 'center-0deg', x: 0.30, y: -0.05, yawDeg: 0 },
-  { label: 'outer-30deg', x: 0.35, y: -0.08, yawDeg: 30 },
-  { label: 'inner-45deg', x: 0.20, y: -0.04, yawDeg: 45 },
-  { label: 'far-right-20deg', x: 0.26, y: -0.23, yawDeg: 20 },
-  { label: 'left-front--35deg', x: 0.14, y: 0.16, yawDeg: -35 },
-  { label: 'near-bin-60deg', x: 0.33, y: 0.06, yawDeg: 60 },
-];
-
-function isCubeInBin(state: SimState): boolean {
-  const [cx, cy, cz] = state.cubePosition;
-  const { centerX, centerY } = WORKSPACE.bin;
-  const innerLimit = 0.068; // 7 cm inner half-width minus small margin
-  return (
-    Math.abs(cx - centerX) <= innerLimit &&
-    Math.abs(cy - centerY) <= innerLimit &&
-    cz >= 0.015 &&
-    cz <= 0.065
-  );
+interface BenchmarkSummary {
+  totalRuns: number;
+  passed: number;
+  passRatePct: number;
+  avgDurationS: number;
+  maxSlipMm: number;
+  elapsedWallS: number;
+  rows: BenchmarkSeedRow[];
+  failedLogs: RunLog[];
 }
+
+declare global {
+  interface Window {
+    __lastRunLog?: RunLog;
+    __lastBenchmark?: BenchmarkSummary;
+  }
+}
+
+const BENCHMARK_SEEDS = 100;
+const MAX_TICKS_PER_RUN = 25 * CONTROL_HZ; // 25 s hard cap per episode
 
 async function init(): Promise<void> {
   const viewport = document.getElementById('viewport');
@@ -68,7 +63,10 @@ async function init(): Promise<void> {
   try {
     const loaded = await loadYamSimulation();
     const sim = new YamSimulator(loaded);
-    const homeCmd = sim.resetToHome();
+    let currentSeed: number | null = 1;
+
+    const initialReset = sim.reset(currentSeed);
+    const homeCmd = initialReset.homeCommand;
 
     const manualController = new ManualController(
       sim.armActuators.map((a) => ({ min: a.min, max: a.max })),
@@ -83,36 +81,37 @@ async function init(): Promise<void> {
 
     const renderer = new MujocoRenderer(viewport, sim.mujoco, sim.model);
 
-    // 6-trial grasp stress test state
-    let graspStressActive = false;
-    let graspTrialIdx = 0;
-    let graspPhase: 'settle' | 'run' = 'settle';
-    let graspResults: GraspTrialResult[] = [];
+    let activeLogger: RunLogger | null = null;
+    let lastRunLog: RunLog | null = null;
+    let benchmarkRunning = false;
+    let benchmarkCancelRequested = false;
 
-    const cancelGraspStress = (): void => {
-      graspStressActive = false;
-    };
-
-    const startGraspTrial = (idx: number): void => {
-      const spec = GRASP_STRESS_TRIALS[idx];
-      const cmd = sim.dropCubeAt(
-        spec.x,
-        spec.y,
-        0.024,
-        (spec.yawDeg * Math.PI) / 180
+    const finalizeLiveRun = (
+      fsmState: string,
+      failureReason: string | null,
+      maxSlipMm: number
+    ): void => {
+      if (!activeLogger) return;
+      const result: SuccessCheckResult = checkPickPlaceSuccess(sim.getState());
+      lastRunLog = activeLogger.finalize(
+        fsmState,
+        failureReason,
+        maxSlipMm,
+        result
       );
-      pickPlaceController.reset();
-      manualController.setCommand(cmd);
-      activeController = manualController;
-      graspTrialIdx = idx;
-      graspPhase = 'settle';
-      panel.setTestStatus(
-        `Grasp ${idx + 1}/${GRASP_STRESS_TRIALS.length}: ${spec.label}`
+      activeLogger = null;
+      window.__lastRunLog = lastRunLog;
+      panel.setLogAvailable(true);
+      panel.setRunSuccessResult(result, lastRunLog.steps.length);
+      console.log(
+        `[RunLog] seed=${lastRunLog.seed} result=${result.success ? 'SUCCESS' : 'FAIL'} ` +
+          `(${result.reason}), ticks=${lastRunLog.steps.length}, slip=${lastRunLog.maxSlipMm} mm`
       );
     };
 
     const switchToManual = (cmd?: ReturnType<YamSimulator['resetToHome']>): void => {
-      cancelGraspStress();
+      benchmarkCancelRequested = true;
+      activeLogger = null;
       const targetCmd = cmd ?? {
         jointTargets: sim.getState().jointPositions,
         gripperTarget: sim.getState().gripperPosition,
@@ -125,36 +124,183 @@ async function init(): Promise<void> {
       renderer.setIKMarkers([]);
     };
 
+    const runBenchmark100 = async (): Promise<void> => {
+      if (benchmarkRunning) {
+        benchmarkCancelRequested = true;
+        return;
+      }
+
+      benchmarkRunning = true;
+      benchmarkCancelRequested = false;
+      activeLogger = null;
+      renderer.setIKMarkers([]);
+      panel.setBenchmarkRunning(true);
+
+      const wallStart = performance.now();
+      const rows: BenchmarkSeedRow[] = [];
+      const failedLogs: RunLog[] = [];
+      let passed = 0;
+      let totalDurationS = 0;
+      let worstSlipMm = 0;
+
+      for (let seed = 1; seed <= BENCHMARK_SEEDS; seed++) {
+        if (benchmarkCancelRequested) break;
+
+        currentSeed = seed;
+        panel.setSeed(seed);
+        const resetInfo = sim.reset(seed);
+        const logger = new RunLogger(
+          seed,
+          pickPlaceController.name,
+          CONTROL_HZ
+        );
+
+        pickPlaceController.reset();
+        pickPlaceController.start(true);
+        activeController = pickPlaceController;
+
+        for (let tick = 0; tick < MAX_TICKS_PER_RUN; tick++) {
+          const { state, command } = sim.stepControlTick(pickPlaceController);
+          const fsm = pickPlaceController.getStatus();
+          logger.recordStep(state, command, fsm.state);
+          if (fsm.state === 'DONE' || fsm.state === 'TIMEOUT') {
+            break;
+          }
+        }
+
+        const finalState = sim.getState();
+        const fsm = pickPlaceController.getStatus();
+        const evalResult = checkPickPlaceSuccess(finalState);
+        const runLog = logger.finalize(
+          fsm.state,
+          fsm.failureReason,
+          fsm.grasp.maxSlipMm,
+          evalResult
+        );
+
+        lastRunLog = runLog;
+        window.__lastRunLog = runLog;
+        panel.setLogAvailable(true);
+
+        if (evalResult.success) {
+          passed += 1;
+        } else {
+          failedLogs.push(runLog);
+        }
+
+        totalDurationS += runLog.durationS;
+        worstSlipMm = Math.max(worstSlipMm, runLog.maxSlipMm);
+
+        rows.push({
+          seed,
+          cubeX: Number(resetInfo.cubePose.x.toFixed(3)),
+          cubeY: Number(resetInfo.cubePose.y.toFixed(3)),
+          yawDeg: Number(((resetInfo.cubePose.yaw * 180) / Math.PI).toFixed(1)),
+          fsmState: fsm.state,
+          durationS: runLog.durationS,
+          maxSlipMm: runLog.maxSlipMm,
+          success: evalResult.success,
+          reason: fsm.failureReason ?? evalResult.reason,
+        });
+
+        // Keep viewport and progress responsive between runs
+        panel.setFSMStatus(fsm);
+        panel.setEvalStatus(
+          `Benchmark: ${seed}/${BENCHMARK_SEEDS} (${passed} passed)`
+        );
+        panel.updateActuals(finalState);
+        panel.setTargets(sim.getAppliedCommand());
+        renderer.updateTcpMarker(finalState.eePosition, finalState.eeZAxis);
+        renderer.sync(sim.data);
+        renderer.render();
+
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      }
+
+      const elapsedWallS = (performance.now() - wallStart) / 1000;
+      const completed = rows.length;
+      const passRatePct = completed > 0 ? (passed / completed) * 100 : 0;
+      const avgDurationS = completed > 0 ? totalDurationS / completed : 0;
+
+      const summary: BenchmarkSummary = {
+        totalRuns: completed,
+        passed,
+        passRatePct: Number(passRatePct.toFixed(1)),
+        avgDurationS: Number(avgDurationS.toFixed(2)),
+        maxSlipMm: Number(worstSlipMm.toFixed(2)),
+        elapsedWallS: Number(elapsedWallS.toFixed(2)),
+        rows,
+        failedLogs,
+      };
+      window.__lastBenchmark = summary;
+
+      benchmarkRunning = false;
+      panel.setBenchmarkRunning(false);
+
+      if (benchmarkCancelRequested) {
+        panel.setEvalStatus(
+          `Stopped at ${completed}/${BENCHMARK_SEEDS} (${passed} passed)`,
+          'neutral'
+        );
+      } else {
+        const metGoal = passed >= 95;
+        panel.setEvalStatus(
+          `100-Run: ${passed}/${completed} (${passRatePct.toFixed(0)}%) • max slip ${worstSlipMm.toFixed(1)} mm`,
+          metGoal ? 'pass' : 'fail'
+        );
+        console.log(
+          `[Benchmark] ${passed}/${completed} succeeded (${passRatePct.toFixed(1)}%) ` +
+            `in ${elapsedWallS.toFixed(1)}s wall time (avg sim ${avgDurationS.toFixed(1)}s, max slip ${worstSlipMm.toFixed(2)} mm)`
+        );
+        const failures = rows.filter((r) => !r.success);
+        if (failures.length > 0) {
+          console.warn(`Failed seeds (${failures.length}):`);
+          console.table(failures);
+        } else {
+          console.log('Zero failures across all 100 seeded runs!');
+        }
+      }
+    };
+
     const panel = new ControlPanel(
       panelEl,
       sim.armActuators,
       sim.gripperActuator,
       homeCmd,
+      currentSeed,
       {
+        onResetSeed: (seed) => {
+          benchmarkCancelRequested = true;
+          currentSeed = seed;
+          const res = sim.reset(seed);
+          switchToManual(res.homeCommand);
+          const msg =
+            `reset(${seed}) -> cube (${res.cubePose.x.toFixed(3)}, ` +
+            `${res.cubePose.y.toFixed(3)}) m, yaw ${((res.cubePose.yaw * 180) / Math.PI).toFixed(1)}°`;
+          console.log(msg);
+          panel.setEvalStatus(`Seed ${seed} ready`);
+          notice = { text: msg, isError: false, expiresAt: performance.now() + 4000 };
+        },
         onJointChange: (idx, val) => {
-          if (activeController !== manualController || graspStressActive) {
+          if (activeController !== manualController || benchmarkRunning) {
             switchToManual();
           }
           manualController.setJointTarget(idx, val);
         },
         onGripperChange: (val) => {
-          if (activeController !== manualController || graspStressActive) {
+          if (activeController !== manualController || benchmarkRunning) {
             switchToManual();
           }
           manualController.setGripperTarget(val);
         },
         onResetHome: () => {
+          currentSeed = null;
           switchToManual(sim.resetToHome());
-          panel.setTestStatus('Tests: Ready');
-        },
-        onDropTable: () => {
-          switchToManual(sim.dropCubeAt(0.32, -0.05, 0.16));
-        },
-        onDropBin: () => {
-          switchToManual(sim.dropCubeAt(0.28, 0.24, 0.18));
+          panel.setEvalStatus('Result: Reset home');
         },
         onRunIKTest: () => {
-          cancelGraspStress();
+          benchmarkCancelRequested = true;
+          activeLogger = null;
           pickPlaceController.reset();
           panel.setFSMStatus(pickPlaceController.getStatus());
           sim.resetToHome();
@@ -163,16 +309,24 @@ async function init(): Promise<void> {
           renderer.setIKMarkers(ikTestController.getMarkers());
         },
         onRunPickPlace: () => {
-          cancelGraspStress();
+          if (benchmarkRunning) return;
           renderer.setIKMarkers([]);
-          pickPlaceController.start();
+          activeLogger = new RunLogger(
+            currentSeed,
+            pickPlaceController.name,
+            CONTROL_HZ
+          );
+          panel.setEvalStatus('Running pick & place...');
+          pickPlaceController.start(false);
           activeController = pickPlaceController;
         },
-        onRunGraspTest: () => {
-          renderer.setIKMarkers([]);
-          graspResults = [];
-          graspStressActive = true;
-          startGraspTrial(0);
+        onRunBenchmark100: () => {
+          void runBenchmark100();
+        },
+        onDownloadLog: () => {
+          if (!lastRunLog) return;
+          const seedTag = lastRunLog.seed !== null ? `seed-${lastRunLog.seed}` : 'manual';
+          downloadJson(`yam-run-${seedTag}.json`, lastRunLog);
         },
         onManualMode: () => {
           switchToManual();
@@ -181,20 +335,22 @@ async function init(): Promise<void> {
     );
 
     let notice: HudNotice = {
-      text: 'Click "Grasp Stress (6x)" to measure slip across rotated & edge placements',
+      text: 'Test reset(seed), click "Pick & Place", or click "Run 100 Seeds"',
       isError: false,
       expiresAt: Number.POSITIVE_INFINITY,
     };
 
     renderer.setTableClickHandler((x, y) => {
+      if (benchmarkRunning) return;
       const check = validateCubePlacement(x, y);
       if (check.valid) {
         if (
-          graspStressActive ||
-          (activeController === pickPlaceController && pickPlaceController.isRunning())
+          activeController === pickPlaceController &&
+          pickPlaceController.isRunning()
         ) {
           switchToManual();
         }
+        currentSeed = null;
         sim.placeCubeAt(x, y);
         const msg = `Placed cube at (${x.toFixed(3)}, ${y.toFixed(3)}) m`;
         notice = { text: msg, isError: false, expiresAt: performance.now() + 3000 };
@@ -213,56 +369,26 @@ async function init(): Promise<void> {
       const frameDt = (now - lastTime) / 1000;
       lastTime = now;
 
-      sim.step(frameDt, activeController);
+      if (benchmarkRunning) {
+        return;
+      }
+
+      sim.step(frameDt, activeController, (tickState, tickCmd) => {
+        if (activeController === pickPlaceController && activeLogger) {
+          activeLogger.recordStep(
+            tickState,
+            tickCmd,
+            pickPlaceController.getStatus().state
+          );
+        }
+      });
 
       const state = sim.getState();
 
-      // Advance 6-trial grasp stress test
-      if (graspStressActive) {
-        if (graspPhase === 'settle' && state.time >= 0.25) {
-          graspPhase = 'run';
-          pickPlaceController.start();
-          activeController = pickPlaceController;
-        } else if (graspPhase === 'run') {
-          const fsm = pickPlaceController.getStatus();
-          if (fsm.state === 'DONE' || fsm.state === 'TIMEOUT') {
-            const spec = GRASP_STRESS_TRIALS[graspTrialIdx];
-            const inBin = isCubeInBin(state);
-            const slipOk =
-              !fsm.grasp.droppedDuringCarry && fsm.grasp.maxSlipMm <= 5.0;
-            const passed = fsm.state === 'DONE' && inBin && slipOk;
-            graspResults.push({
-              trial: graspTrialIdx + 1,
-              label: spec.label,
-              pos: `(${spec.x.toFixed(2)}, ${spec.y.toFixed(2)})`,
-              yawDeg: spec.yawDeg,
-              maxSlipMm: Number(fsm.grasp.maxSlipMm.toFixed(2)),
-              dropSlipMm: Number(fsm.grasp.maxDownwardSlipMm.toFixed(2)),
-              inBin,
-              passed,
-              note:
-                fsm.failureReason ??
-                (fsm.grasp.droppedDuringCarry
-                  ? 'dropped'
-                  : !inBin
-                    ? 'missed bin'
-                    : slipOk
-                      ? 'PASS'
-                      : 'excess slip'),
-            });
-
-            if (graspTrialIdx + 1 < GRASP_STRESS_TRIALS.length) {
-              startGraspTrial(graspTrialIdx + 1);
-            } else {
-              graspStressActive = false;
-              const passCount = graspResults.filter((r) => r.passed).length;
-              const worstSlip = Math.max(...graspResults.map((r) => r.maxSlipMm));
-              panel.setTestStatus(
-                `Grasp: ${passCount}/${graspResults.length} passed (max slip ${worstSlip.toFixed(1)} mm)`
-              );
-              console.table(graspResults);
-            }
-          }
+      if (activeController === pickPlaceController && activeLogger) {
+        const fsm = pickPlaceController.getStatus();
+        if (fsm.state === 'DONE' || fsm.state === 'TIMEOUT') {
+          finalizeLiveRun(fsm.state, fsm.failureReason, fsm.grasp.maxSlipMm);
         }
       }
 
@@ -274,7 +400,7 @@ async function init(): Promise<void> {
 
       if (activeController === ikTestController) {
         renderer.setIKMarkers(ikTestController.getMarkers());
-        panel.setTestStatus(`IK: ${ikTestController.getSummaryText()}`);
+        panel.setEvalStatus(`IK: ${ikTestController.getSummaryText()}`);
       } else if (activeController === pickPlaceController) {
         panel.setFSMStatus(pickPlaceController.getStatus());
       }
@@ -295,18 +421,13 @@ async function init(): Promise<void> {
                 ? '#82b8ff'
                 : '#b7c4d6';
 
-        const slipTag =
-          activeController === pickPlaceController
-            ? ` • Slip: ${fsm.grasp.maxSlipMm.toFixed(1)} mm`
-            : '';
-
         const stateLine =
           activeController === pickPlaceController
             ? `<div class="hud-state" style="color:${stateColor}">STATE: ${fsm.state}` +
               (fsm.stateTimeoutS > 0
                 ? ` (${fsm.stateElapsedS.toFixed(1)}s / ${fsm.stateTimeoutS.toFixed(1)}s)`
                 : ` (total ${fsm.totalElapsedS.toFixed(1)}s)`) +
-              `${slipTag}` +
+              ` • Slip: ${fsm.grasp.maxSlipMm.toFixed(1)} mm` +
               (fsm.failureReason ? ` — ${fsm.failureReason}` : '') +
               `</div>`
             : '';
@@ -316,8 +437,9 @@ async function init(): Promise<void> {
           ? `<div class="hud-status ${activeNotice.isError ? 'hud-error' : 'hud-ok'}">${activeNotice.text}</div>`
           : '';
 
+        const seedTag = currentSeed !== null ? `Seed: ${currentSeed} • ` : '';
         hud.innerHTML =
-          `<div>Ctrl: ${rate.toFixed(1)} Hz (${activeController.name}) • ` +
+          `<div>${seedTag}Ctrl: ${rate.toFixed(1)} Hz (${activeController.name}) • ` +
           `Cube: (${cx.toFixed(3)}, ${cy.toFixed(3)}, ${cz.toFixed(3)}) m • ` +
           `Tilt: ${tiltDeg.toFixed(1)}°</div>${stateLine}${statusHtml}`;
       }

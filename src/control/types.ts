@@ -10,6 +10,7 @@ export interface SimState {
   gripperPosition: number;  // left_finger slide position (m)
   cubePosition: Vec3;       // cube center (x, y, z) in MuJoCo world frame (m)
   cubeYaw: number;          // cube yaw around world Z (rad)
+  cubeLinearSpeed: number;  // cube linear speed (m/s)
   binPosition: Vec3;        // bin body origin (x, y, z) in MuJoCo world frame (m)
   eePosition: Vec3;         // fingertip TCP world position (m)
   eeZAxis: Vec3;            // yam_grasp_site local +Z axis in world frame (finger pointing direction)

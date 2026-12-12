@@ -1,5 +1,6 @@
 import type { ControlCommand, SimState } from '../control/types';
 import type { PickPlaceStatus } from '../control/PickPlaceController';
+import type { SuccessCheckResult } from '../sim/evaluation';
 import type { ActuatorInfo } from '../sim/YamSimulator';
 
 interface SliderRow {
@@ -9,28 +10,32 @@ interface SliderRow {
 }
 
 export interface ControlPanelCallbacks {
+  onResetSeed: (seed: number) => void;
   onJointChange: (jointIndex: number, value: number) => void;
   onGripperChange: (value: number) => void;
   onResetHome: () => void;
-  onDropTable: () => void;
-  onDropBin: () => void;
   onRunIKTest: () => void;
   onRunPickPlace: () => void;
-  onRunGraspTest: () => void;
+  onRunBenchmark100: () => void;
+  onDownloadLog: () => void;
   onManualMode: () => void;
 }
 
 export class ControlPanel {
   private readonly jointRows: SliderRow[] = [];
   private readonly gripperRow: SliderRow;
+  private readonly seedInput: HTMLInputElement;
   private readonly fsmStatusEl: HTMLDivElement;
-  private readonly testStatusEl: HTMLDivElement;
+  private readonly evalStatusEl: HTMLDivElement;
+  private readonly benchmarkBtn: HTMLButtonElement;
+  private readonly downloadBtn: HTMLButtonElement;
 
   constructor(
     container: HTMLElement,
     armActuators: ActuatorInfo[],
     gripperActuator: ActuatorInfo,
     initialCommand: ControlCommand,
+    initialSeed: number,
     callbacks: ControlPanelCallbacks
   ) {
     container.innerHTML = '';
@@ -45,6 +50,24 @@ export class ControlPanel {
       .addEventListener('click', () => callbacks.onResetHome());
     container.appendChild(header);
 
+    // Seeded reset row
+    const seedRow = document.createElement('div');
+    seedRow.className = 'seed-row';
+    seedRow.innerHTML = `
+      <span class="field-label">Seed</span>
+      <input type="number" class="seed-input" min="0" step="1" value="${initialSeed}" />
+      <button type="button" class="btn-action" data-action="reset-seed">Reset(seed)</button>
+    `;
+    this.seedInput = seedRow.querySelector('.seed-input') as HTMLInputElement;
+    (seedRow.querySelector('[data-action="reset-seed"]') as HTMLButtonElement)
+      .addEventListener('click', () => {
+        const parsed = Math.max(0, Math.floor(Number(this.seedInput.value) || 0));
+        this.seedInput.value = String(parsed);
+        callbacks.onResetSeed(parsed);
+      });
+    container.appendChild(seedRow);
+
+    // Main run controls
     const mainRow = document.createElement('div');
     mainRow.className = 'panel-actions';
     mainRow.innerHTML = `
@@ -62,23 +85,31 @@ export class ControlPanel {
     this.fsmStatusEl.textContent = 'State: IDLE';
     container.appendChild(this.fsmStatusEl);
 
-    const toolsRow = document.createElement('div');
-    toolsRow.className = 'panel-actions';
-    toolsRow.innerHTML = `
-      <button type="button" class="btn-primary" data-action="grasp-test">Grasp Stress (6x)</button>
-      <button type="button" class="btn-action" data-action="ik-test">10-Pt IK Test</button>
+    // Benchmark + Log export row
+    const benchRow = document.createElement('div');
+    benchRow.className = 'panel-actions';
+    benchRow.innerHTML = `
+      <button type="button" class="btn-primary" data-action="bench-100">Run 100 Seeds</button>
+      <button type="button" class="btn-action" data-action="download-log" disabled>Download Log</button>
     `;
-    (toolsRow.querySelector('[data-action="grasp-test"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onRunGraspTest());
-    (toolsRow.querySelector('[data-action="ik-test"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onRunIKTest());
-    container.appendChild(toolsRow);
+    this.benchmarkBtn = benchRow.querySelector(
+      '[data-action="bench-100"]'
+    ) as HTMLButtonElement;
+    this.downloadBtn = benchRow.querySelector(
+      '[data-action="download-log"]'
+    ) as HTMLButtonElement;
+    this.benchmarkBtn.addEventListener('click', () =>
+      callbacks.onRunBenchmark100()
+    );
+    this.downloadBtn.addEventListener('click', () => callbacks.onDownloadLog());
+    container.appendChild(benchRow);
 
-    this.testStatusEl = document.createElement('div');
-    this.testStatusEl.className = 'ik-status';
-    this.testStatusEl.textContent = 'Tests: Ready';
-    container.appendChild(this.testStatusEl);
+    this.evalStatusEl = document.createElement('div');
+    this.evalStatusEl.className = 'ik-status';
+    this.evalStatusEl.textContent = 'Result: Waiting for run';
+    container.appendChild(this.evalStatusEl);
 
+    // Joint sliders
     const jointsGroup = document.createElement('div');
     jointsGroup.className = 'panel-group';
 
@@ -113,19 +144,12 @@ export class ControlPanel {
     this.gripperRow = gripperRow.controls;
     container.appendChild(gripperRow.element);
 
-    const dropRow = document.createElement('div');
-    dropRow.className = 'panel-actions';
-    dropRow.style.marginTop = '10px';
-    dropRow.style.marginBottom = '0';
-    dropRow.innerHTML = `
-      <button type="button" class="btn-action" data-action="table">Reset Cube</button>
-      <button type="button" class="btn-action" data-action="bin">Drop in Bin</button>
-    `;
-    (dropRow.querySelector('[data-action="table"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onDropTable());
-    (dropRow.querySelector('[data-action="bin"]') as HTMLButtonElement)
-      .addEventListener('click', () => callbacks.onDropBin());
-    container.appendChild(dropRow);
+    const ikBtn = document.createElement('button');
+    ikBtn.type = 'button';
+    ikBtn.className = 'btn-action btn-full';
+    ikBtn.textContent = 'Run 10-Pt IK Check';
+    ikBtn.addEventListener('click', () => callbacks.onRunIKTest());
+    container.appendChild(ikBtn);
   }
 
   private createSliderRow(
@@ -186,6 +210,18 @@ export class ControlPanel {
     };
   }
 
+  public setSeed(seed: number): void {
+    this.seedInput.value = String(seed);
+  }
+
+  public setBenchmarkRunning(running: boolean): void {
+    this.benchmarkBtn.textContent = running ? 'Stop Benchmark' : 'Run 100 Seeds';
+  }
+
+  public setLogAvailable(available: boolean): void {
+    this.downloadBtn.disabled = !available;
+  }
+
   public setFSMStatus(status: PickPlaceStatus): void {
     let cls = 'fsm-running';
     if (status.state === 'IDLE') cls = 'fsm-idle';
@@ -206,8 +242,28 @@ export class ControlPanel {
     }
   }
 
-  public setTestStatus(text: string): void {
-    this.testStatusEl.textContent = text;
+  public setEvalStatus(
+    text: string,
+    tone: 'neutral' | 'pass' | 'fail' = 'neutral'
+  ): void {
+    this.evalStatusEl.className =
+      tone === 'pass'
+        ? 'ik-status eval-pass'
+        : tone === 'fail'
+          ? 'ik-status eval-fail'
+          : 'ik-status';
+    this.evalStatusEl.textContent = text;
+  }
+
+  public setRunSuccessResult(
+    result: SuccessCheckResult,
+    stepCount: number
+  ): void {
+    if (result.success) {
+      this.setEvalStatus(`SUCCESS (${stepCount} logged ticks)`, 'pass');
+    } else {
+      this.setEvalStatus(`FAIL: ${result.reason}`, 'fail');
+    }
   }
 
   public setTargets(command: ControlCommand): void {

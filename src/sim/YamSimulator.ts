@@ -6,7 +6,7 @@ import {
   type Vec3,
 } from '../control/types';
 import type { LoadedSimulation, MujocoData, MujocoModel, MujocoModule } from './mujocoLoader';
-import { CUBE_DROP_Z } from './workspace';
+import { CUBE_DROP_Z, sampleSeededCubePose, type SeededCubePose } from './workspace';
 
 export interface ActuatorInfo {
   index: number;
@@ -17,6 +17,17 @@ export interface ActuatorInfo {
   qposAdr: number;
   isGripper: boolean;
 }
+
+export interface SeededResetResult {
+  seed: number;
+  cubePose: SeededCubePose;
+  homeCommand: ControlCommand;
+}
+
+export type ControlTickCallback = (
+  state: SimState,
+  command: ControlCommand
+) => void;
 
 export const CONTROL_HZ = 20;
 const CONTROL_DT = 1 / CONTROL_HZ;
@@ -30,6 +41,7 @@ export class YamSimulator {
   public readonly model: MujocoModel;
   public readonly data: MujocoData;
   public readonly dt: number;
+  public readonly stepsPerControlTick: number;
   public readonly armActuators: ActuatorInfo[];
   public readonly gripperActuator: ActuatorInfo;
   public readonly graspSiteId: number;
@@ -48,6 +60,7 @@ export class YamSimulator {
     this.model = loaded.model;
     this.data = loaded.data;
     this.dt = this.model.opt.timestep;
+    this.stepsPerControlTick = Math.max(1, Math.round(CONTROL_DT / this.dt));
 
     this.homeKeyId = this.mujoco.mj_name2id(
       this.model,
@@ -144,12 +157,7 @@ export class YamSimulator {
   }
 
   public getAppliedCommand(): ControlCommand {
-    return {
-      jointTargets: this.armActuators.map(
-        (a) => this.data.ctrl[a.index] as number
-      ),
-      gripperTarget: this.data.ctrl[this.gripperActuator.index] as number,
-    };
+    return this.getHomeCommand();
   }
 
   public resetToHome(): ControlCommand {
@@ -162,6 +170,26 @@ export class YamSimulator {
     this.nextControlTime = 0;
     this.controlTickCount = 0;
     return this.getHomeCommand();
+  }
+
+  public reset(seed: number): SeededResetResult {
+    const homeCommand = this.resetToHome();
+    const cubePose = sampleSeededCubePose(seed);
+    this.placeCubeAt(cubePose.x, cubePose.y, 0.022, cubePose.yaw);
+
+    // Briefly settle the cube onto the tabletop while holding home pose
+    const settleSteps = Math.round(0.15 / this.dt);
+    for (let i = 0; i < settleSteps; i++) {
+      this.mujoco.mj_step(this.model, this.data);
+    }
+    this.mujoco.mj_forward(this.model, this.data);
+
+    this.simTime = 0;
+    this.physicsAccumulator = 0;
+    this.nextControlTime = 0;
+    this.controlTickCount = 0;
+
+    return { seed, cubePose, homeCommand };
   }
 
   public placeCubeAt(x: number, y: number, z = CUBE_DROP_Z, yaw = 0): void {
@@ -205,6 +233,15 @@ export class YamSimulator {
     const y = this.data.qpos[adr + 5] as number;
     const z = this.data.qpos[adr + 6] as number;
     return Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+  }
+
+  public getCubeLinearSpeed(): number {
+    const v = this.cubeDofAdr;
+    return Math.hypot(
+      this.data.qvel[v + 0] as number,
+      this.data.qvel[v + 1] as number,
+      this.data.qvel[v + 2] as number
+    );
   }
 
   public getBinPosition(): Vec3 {
@@ -251,6 +288,7 @@ export class YamSimulator {
       gripperPosition: this.data.qpos[this.gripperActuator.qposAdr] as number,
       cubePosition: this.getCubePosition(),
       cubeYaw: this.getCubeYaw(),
+      cubeLinearSpeed: this.getCubeLinearSpeed(),
       binPosition: this.getBinPosition(),
       eePosition: ee.position,
       eeZAxis: ee.zAxis,
@@ -272,16 +310,41 @@ export class YamSimulator {
     this.data.ctrl[g.index] = clamp(command.gripperTarget, g.min, g.max);
   }
 
-  public step(realDt: number, controller: Controller): void {
+  // Advances exactly one 20 Hz control tick (25 MuJoCo steps at dt=0.002s) for headless benchmarks
+  public stepControlTick(controller: Controller): {
+    state: SimState;
+    command: ControlCommand;
+  } {
+    const state = this.getState();
+    const command = controller.compute(state);
+    this.applyCommand(command);
+    this.controlTickCount += 1;
+
+    for (let i = 0; i < this.stepsPerControlTick; i++) {
+      this.mujoco.mj_step(this.model, this.data);
+      this.simTime += this.dt;
+    }
+    this.nextControlTime = this.simTime;
+
+    return { state, command };
+  }
+
+  public step(
+    realDt: number,
+    controller: Controller,
+    onControlTick?: ControlTickCallback
+  ): void {
     const clampedDt = Math.min(Math.max(realDt, 0), 0.05);
     this.physicsAccumulator += clampedDt;
 
     while (this.physicsAccumulator >= this.dt) {
       if (this.simTime + 1e-9 >= this.nextControlTime) {
-        const command = controller.compute(this.getState());
+        const state = this.getState();
+        const command = controller.compute(state);
         this.applyCommand(command);
         this.controlTickCount += 1;
         this.nextControlTime += CONTROL_DT;
+        onControlTick?.(state, command);
       }
 
       this.mujoco.mj_step(this.model, this.data);

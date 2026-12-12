@@ -242,3 +242,47 @@ body,
   font-size: 13px;
   font-weight: 700;
 }
+
+.field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #9fb0c6;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.seed-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.seed-input {
+  width: 100%;
+  padding: 5px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #141a23;
+  color: #e6edf7;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.btn-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.eval-pass {
+  border: 1px solid rgba(53, 208, 127, 0.5);
+  background: rgba(31, 138, 82, 0.22);
+  color: #6ef0ab;
+}
+
+.eval-fail {
+  border: 1px solid rgba(255, 107, 107, 0.55);
+  background: rgba(217, 56, 56, 0.22);
+  color: #ff9c9c;
+}

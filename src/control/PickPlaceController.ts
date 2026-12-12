@@ -55,7 +55,7 @@ const GRIPPER_OPEN = 0.037;
 const GRIPPER_CLOSE = 0.0;
 const GRIPPER_OPEN_THRESHOLD = 0.032;
 const GRIPPER_JAM_THRESHOLD = 0.026; // if forced below this during descend, retreat & re-open
-const MAX_RECOVER_RETRIES = 1;
+const MAX_RECOVER_RETRIES = 2;
 
 const APPROACH_Z = 0.115;
 const GRASP_Z = 0.021; // fingertip pad center at cube center (0.020), tips ~4.5 mm above table
@@ -104,6 +104,7 @@ export class PickPlaceController implements Controller {
   private jamTicks = 0;
   private recoverRetries = 0;
   private failureReason: string | null = null;
+  private quiet = false;
 
   private commandedJoints: number[] = [];
   private targetJoints: number[] = [];
@@ -134,7 +135,8 @@ export class PickPlaceController implements Controller {
     this.targetJoints = [...homeJoints];
   }
 
-  public start(): void {
+  public start(quiet = false): void {
+    this.quiet = quiet;
     this.pendingStart = true;
     this.failureReason = null;
     this.stateTicks = 0;
@@ -207,9 +209,12 @@ export class PickPlaceController implements Controller {
     this.stateTicks = 0;
     this.settleTicks = 0;
     this.jamTicks = 0;
-    console.log(
-      `[PickPlace] ${prev} -> ${next} (run t=${(this.totalTicks / CONTROL_HZ).toFixed(2)}s)`
-    );
+    if (!this.quiet) {
+        console.log(
+        `[PickPlace] ${prev} -> ${next} (run t=${(this.totalTicks / CONTROL_HZ).toFixed(2)}s)`
+      );
+    }
+    
 
     switch (next) {
       case 'OPEN_GRIPPER': {
@@ -346,7 +351,9 @@ export class PickPlaceController implements Controller {
   private fail(reason: string): void {
     this.state = 'TIMEOUT';
     this.failureReason = reason;
-    console.warn(`[PickPlace] TIMEOUT: ${reason}`);
+    if (!this.quiet) {
+      console.warn(`[PickPlace] TIMEOUT: ${reason}`);
+    }
   }
 
   private startCartesianSegment(
@@ -362,9 +369,19 @@ export class PickPlaceController implements Controller {
     this.segAlignCubeYaw = alignCubeYaw;
   }
 
-  private stepJointRamp(): number {
+  private stepJointRamp(leadBaseYaw = false): number {
+    const yawDiff = this.targetJoints[0] - this.commandedJoints[0];
+    const waitForBaseYaw = leadBaseYaw && Math.abs(yawDiff) > 0.25;
+
     let maxRemaining = 0;
     for (let i = 0; i < 6; i++) {
+      if (waitForBaseYaw && i > 0) {
+        maxRemaining = Math.max(
+          maxRemaining,
+          Math.abs(this.targetJoints[i] - this.commandedJoints[i])
+        );
+        continue;
+      }
       const diff = this.targetJoints[i] - this.commandedJoints[i];
       const step = clamp(diff, -MAX_JOINT_STEP_PER_TICK, MAX_JOINT_STEP_PER_TICK);
       this.commandedJoints[i] += step;
@@ -434,7 +451,7 @@ export class PickPlaceController implements Controller {
         break;
 
       case 'APPROACH_CUBE': {
-        const remaining = this.stepJointRamp();
+        const remaining = this.stepJointRamp(true);
         const posErr = dist3(state.eePosition, this.segEnd);
         const tiltDeg = computeDownwardTiltDeg(state.eeZAxis);
         // Never descend unless the gripper is verified open
