@@ -4,13 +4,19 @@ import { CONTROL_HZ, YamSimulator } from './sim/YamSimulator';
 import { validateCubePlacement } from './sim/workspace';
 import { checkPickPlaceSuccess, type SuccessCheckResult } from './sim/evaluation';
 import { downloadJson, RunLogger, type RunLog } from './sim/RunLogger';
+import type { TaskId } from './sim/tasks';
 import type { Controller } from './control/types';
 import { ManualController } from './control/ManualController';
 import { computeDownwardTiltDeg, YamIK } from './control/YamIK';
 import { IKTestController } from './control/IKTestController';
 import { PickPlaceController } from './control/PickPlaceController';
+import { WebcamTeleopController } from './control/WebcamTeleopController';
 import { MujocoRenderer } from './render/MujocoRenderer';
 import { ControlPanel } from './ui/ControlPanel';
+import { WebcamManager } from './teleop/WebcamManager';
+import { PoseTracker } from './teleop/PoseTracker';
+import { clampToArmWorkspace, WristRetargeter } from './teleop/WristRetargeter';
+import { TeleopPanel } from './ui/TeleopPanel';
 
 interface HudNotice {
   text: string;
@@ -63,6 +69,7 @@ async function init(): Promise<void> {
   try {
     const loaded = await loadYamSimulation();
     const sim = new YamSimulator(loaded);
+    let activeTask: TaskId = 'pick_place_bin';
     let currentSeed: number | null = 1;
 
     const initialReset = sim.reset(currentSeed);
@@ -77,6 +84,7 @@ async function init(): Promise<void> {
     const ik = new YamIK(sim.mujoco, sim.model, sim.armActuators, sim.graspSiteId);
     const ikTestController = new IKTestController(ik);
     const pickPlaceController = new PickPlaceController(ik, homeCmd.jointTargets);
+    const teleopController = new WebcamTeleopController(ik, homeCmd);
     let activeController: Controller = manualController;
 
     const renderer = new MujocoRenderer(viewport, sim.mujoco, sim.model);
@@ -203,7 +211,6 @@ async function init(): Promise<void> {
           reason: fsm.failureReason ?? evalResult.reason,
         });
 
-        // Keep viewport and progress responsive between runs
         panel.setFSMStatus(fsm);
         panel.setEvalStatus(
           `Benchmark: ${seed}/${BENCHMARK_SEEDS} (${passed} passed)`
@@ -268,7 +275,38 @@ async function init(): Promise<void> {
       sim.gripperActuator,
       homeCmd,
       currentSeed,
+      activeTask,
       {
+        onTaskChange: (taskId) => {
+          activeTask = taskId;
+          panel.setActiveTask(taskId);
+
+          if (taskId === 'webcam_teleop') {
+            benchmarkCancelRequested = true;
+            activeLogger = null;
+            pickPlaceController.reset();
+            panel.setFSMStatus(pickPlaceController.getStatus());
+            renderer.setIKMarkers([]);
+            teleopController.clearTarget();
+            teleopController.holdFromState(sim.getState());
+            activeController = teleopController;
+            void startTeleopCamera();
+            notice = {
+              text: 'Switched to Task 2: Webcam Teleop',
+              isError: false,
+              expiresAt: performance.now() + 3000,
+            };
+          } else {
+            teleopController.clearTarget();
+            stopTeleopCamera();
+            switchToManual();
+            notice = {
+              text: 'Switched to Task 1: Pick & Place into Bin',
+              isError: false,
+              expiresAt: performance.now() + 3000,
+            };
+          }
+        },
         onResetSeed: (seed) => {
           benchmarkCancelRequested = true;
           currentSeed = seed;
@@ -295,8 +333,14 @@ async function init(): Promise<void> {
         },
         onResetHome: () => {
           currentSeed = null;
-          switchToManual(sim.resetToHome());
-          panel.setEvalStatus('Result: Reset home');
+          const resetCmd = sim.resetToHome();
+          if (activeTask === 'webcam_teleop') {
+            teleopController.setHoldCommand(resetCmd);
+            activeController = teleopController;
+          } else {
+            switchToManual(resetCmd);
+            panel.setEvalStatus('Result: Reset home');
+          }
         },
         onRunIKTest: () => {
           benchmarkCancelRequested = true;
@@ -334,8 +378,127 @@ async function init(): Promise<void> {
       }
     );
 
+    const webcam = new WebcamManager();
+    const poseTracker = new PoseTracker();
+    const wristRetargeter = new WristRetargeter();
+
+    const startTeleopCamera = async (): Promise<void> => {
+      teleopPanel.setRetryVisible(false);
+      teleopPanel.setStatus('Status: Starting camera & pose model...', 'paused');
+      wristRetargeter.startCalibration();
+      teleopController.clearTarget();
+      try {
+        await Promise.all([
+          webcam.start(teleopPanel.getVideoElement()),
+          poseTracker.ensureInitialized(),
+        ]);
+        if (activeTask !== 'webcam_teleop') {
+          poseTracker.stop();
+          webcam.stop();
+          return;
+        }
+        teleopPanel.syncCanvasSize();
+        poseTracker.start(
+          teleopPanel.getVideoElement(),
+          teleopPanel.getCanvasElement(),
+          (snapshot) => {
+            if (activeTask !== 'webcam_teleop') return;
+            const retarget = wristRetargeter.update(
+              snapshot,
+              renderer.getCameraHorizontalBasis()
+            );
+
+            const ready =
+              snapshot.tracked &&
+              retarget.phase === 'ready' &&
+              retarget.targetPos !== null;
+
+            if (ready && retarget.targetPos) {
+              teleopController.setTarget(retarget.targetPos, performance.now());
+            } else {
+              teleopController.clearTarget();
+            }
+
+            const ctrlStatus = teleopController.getStatus();
+            const dotPos = ctrlStatus.jumpTestActive
+              ? ctrlStatus.clampedTarget
+              : retarget.targetPos
+                ? clampToArmWorkspace(retarget.targetPos)
+                : null;
+            renderer.setTeleopTarget(
+              dotPos,
+              !ctrlStatus.jumpTestActive && retarget.inWorkspace
+            );
+            teleopPanel.updateReadout(snapshot, retarget, ctrlStatus);
+
+            if (ctrlStatus.jumpTestActive) {
+              teleopPanel.setStatus('Status: Active (jump safety test)', 'paused');
+            } else if (!snapshot.tracked) {
+              teleopPanel.setStatus('Status: Tracking lost (arm held)', 'lost');
+            } else if (retarget.phase === 'calibrating') {
+              teleopPanel.setStatus(
+                `Status: Calibrating — hold neutral (${retarget.calibrationRemainingS.toFixed(1)}s)`,
+                'paused'
+              );
+            } else {
+              teleopPanel.setStatus('Status: Active', 'active');
+            }
+          }
+        );
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Camera or MediaPipe init failed';
+        console.warn('[Teleop] Init error:', err);
+        poseTracker.stop();
+        webcam.stop();
+        teleopController.clearTarget();
+        renderer.setTeleopTarget(null);
+        teleopPanel.setStatus(`Status: Tracking lost (${message})`, 'lost');
+        teleopPanel.setRetryVisible(true);
+      }
+    };
+
+    const stopTeleopCamera = (): void => {
+      poseTracker.stop();
+      webcam.stop();
+      wristRetargeter.reset();
+      teleopController.clearTarget();
+      renderer.setTeleopTarget(null);
+      teleopPanel.clearOverlay();
+      teleopPanel.setRetryVisible(false);
+      teleopPanel.setStatus('Status: Camera stopped', 'neutral');
+    };
+
+    const teleopPanel = new TeleopPanel(panel.getTask2Container(), {
+      onRetryCamera: () => {
+        if (activeTask === 'webcam_teleop') {
+          void startTeleopCamera();
+        }
+      },
+      onRecalibrate: () => {
+        if (activeTask === 'webcam_teleop') {
+          teleopController.clearTarget();
+          wristRetargeter.startCalibration();
+          teleopPanel.setStatus(
+            'Status: Calibrating — hold neutral (2.0s)',
+            'paused'
+          );
+        }
+      },
+      onTestJump: () => {
+        if (activeTask === 'webcam_teleop') {
+          teleopController.triggerJumpTest();
+        }
+      },
+    });
+
+    window.addEventListener('beforeunload', () => {
+      poseTracker.dispose();
+      webcam.stop();
+    });
+
     let notice: HudNotice = {
-      text: 'Test reset(seed), click "Pick & Place", or click "Run 100 Seeds"',
+      text: 'Use the Task selector to switch between Task 1 and Task 2',
       isError: false,
       expiresAt: Number.POSITIVE_INFINITY,
     };
