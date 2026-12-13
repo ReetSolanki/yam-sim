@@ -1,3 +1,4 @@
+import type { TeleopControllerStatus } from '../control/WebcamTeleopController';
 import type { PoseTrackingSnapshot } from '../teleop/types';
 import type { RetargetState } from '../teleop/WristRetargeter';
 
@@ -6,6 +7,7 @@ export type TeleopStatusTone = 'neutral' | 'active' | 'paused' | 'lost';
 export interface TeleopPanelCallbacks {
   onRetryCamera: () => void;
   onRecalibrate: () => void;
+  onTestJump: () => void;
 }
 
 export class TeleopPanel {
@@ -14,6 +16,7 @@ export class TeleopPanel {
   private readonly canvasEl: HTMLCanvasElement;
   private readonly readoutEl: HTMLDivElement;
   private readonly recalibrateBtn: HTMLButtonElement;
+  private readonly jumpTestBtn: HTMLButtonElement;
   private readonly retryBtn: HTMLButtonElement;
 
   constructor(container: HTMLElement, callbacks: TeleopPanelCallbacks) {
@@ -47,18 +50,25 @@ export class TeleopPanel {
     this.recalibrateBtn = document.createElement('button');
     this.recalibrateBtn.type = 'button';
     this.recalibrateBtn.className = 'btn-primary';
-    this.recalibrateBtn.textContent = 'Recalibrate Neutral';
+    this.recalibrateBtn.textContent = 'Recalibrate';
     this.recalibrateBtn.addEventListener('click', () => callbacks.onRecalibrate());
+
+    this.jumpTestBtn = document.createElement('button');
+    this.jumpTestBtn.type = 'button';
+    this.jumpTestBtn.className = 'btn-action';
+    this.jumpTestBtn.textContent = 'Test Jump';
+    this.jumpTestBtn.addEventListener('click', () => callbacks.onTestJump());
+
+    actionRow.append(this.recalibrateBtn, this.jumpTestBtn);
+    container.appendChild(actionRow);
 
     this.retryBtn = document.createElement('button');
     this.retryBtn.type = 'button';
-    this.retryBtn.className = 'btn-action';
+    this.retryBtn.className = 'btn-primary btn-full';
     this.retryBtn.textContent = 'Retry Camera';
     this.retryBtn.hidden = true;
     this.retryBtn.addEventListener('click', () => callbacks.onRetryCamera());
-
-    actionRow.append(this.recalibrateBtn, this.retryBtn);
-    container.appendChild(actionRow);
+    container.appendChild(this.retryBtn);
 
     this.readoutEl = document.createElement('div');
     this.readoutEl.className = 'teleop-readout';
@@ -68,7 +78,7 @@ export class TeleopPanel {
     const hint = document.createElement('div');
     hint.className = 'teleop-hint';
     hint.textContent =
-      'Calibrate with both hands at mid-height (2s). Left wrist: Left/Right & Up/Down. Right wrist height (gold): Depth (raise = farther, lower = closer).';
+      'Left wrist: L/R & U/D. Right wrist height (gold): Depth. Gripper stays pointing down & speed-limited. Click "Test Jump" to verify jump safety.';
     container.appendChild(hint);
   }
 
@@ -99,11 +109,19 @@ export class TeleopPanel {
 
   public updateReadout(
     snapshot: PoseTrackingSnapshot,
-    retarget: RetargetState
+    retarget: RetargetState,
+    ctrl: TeleopControllerStatus
   ): void {
     const fps = `${snapshot.fps.toFixed(0)} fps`;
+    if (ctrl.jumpTestActive && ctrl.clampedTarget) {
+      const [cx, cy, cz] = ctrl.clampedTarget;
+      this.readoutEl.textContent =
+        `JUMP TEST -> clamped (${cx.toFixed(2)}, ${cy.toFixed(2)}, ${cz.toFixed(2)}) • IK err ${ctrl.ikErrorMm.toFixed(1)} mm`;
+      return;
+    }
+
     if (!snapshot.tracked || !snapshot.sample) {
-      this.readoutEl.textContent = `Left wrist: not visible • ${fps}`;
+      this.readoutEl.textContent = `Left wrist: not visible (arm held) • ${fps}`;
       return;
     }
 
@@ -113,20 +131,21 @@ export class TeleopPanel {
       return;
     }
 
-    if (!retarget.targetPos) {
+    const pos = ctrl.clampedTarget ?? retarget.targetPos;
+    if (!pos) {
       this.readoutEl.textContent = `Target: waiting for calibration • ${fps}`;
       return;
     }
 
-    const [tx, ty, tz] = retarget.targetPos;
+    const [tx, ty, tz] = pos;
     const { right, forward, up } = retarget.deltaMeters;
     const fmtCm = (m: number): string =>
       `${m >= 0 ? '+' : ''}${(m * 100).toFixed(0)}`;
-    const reachTag = retarget.inWorkspace ? 'IN' : 'OUT';
+    const clampTag = ctrl.clamped ? 'CLAMPED' : 'IN';
     const depthTag = retarget.rightDepthTracked ? '' : ' [R held]';
     this.readoutEl.textContent =
-      `Tgt (${tx.toFixed(2)}, ${ty.toFixed(2)}, ${tz.toFixed(2)}) [${reachTag}] • ` +
-      `R:${fmtCm(right)} F:${fmtCm(forward)} U:${fmtCm(up)} cm${depthTag} • ${fps}`;
+      `Tgt (${tx.toFixed(2)}, ${ty.toFixed(2)}, ${tz.toFixed(2)}) [${clampTag}] • ` +
+      `IK ${ctrl.ikErrorMm.toFixed(1)}mm • R:${fmtCm(right)} F:${fmtCm(forward)} U:${fmtCm(up)}cm${depthTag} • ${fps}`;
   }
 
   public setStatus(text: string, tone: TeleopStatusTone = 'neutral'): void {

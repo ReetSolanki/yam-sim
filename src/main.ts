@@ -15,7 +15,7 @@ import { MujocoRenderer } from './render/MujocoRenderer';
 import { ControlPanel } from './ui/ControlPanel';
 import { WebcamManager } from './teleop/WebcamManager';
 import { PoseTracker } from './teleop/PoseTracker';
-import { WristRetargeter } from './teleop/WristRetargeter';
+import { clampToArmWorkspace, WristRetargeter } from './teleop/WristRetargeter';
 import { TeleopPanel } from './ui/TeleopPanel';
 
 interface HudNotice {
@@ -84,7 +84,7 @@ async function init(): Promise<void> {
     const ik = new YamIK(sim.mujoco, sim.model, sim.armActuators, sim.graspSiteId);
     const ikTestController = new IKTestController(ik);
     const pickPlaceController = new PickPlaceController(ik, homeCmd.jointTargets);
-    const teleopController = new WebcamTeleopController(homeCmd);
+    const teleopController = new WebcamTeleopController(ik, homeCmd);
     let activeController: Controller = manualController;
 
     const renderer = new MujocoRenderer(viewport, sim.mujoco, sim.model);
@@ -287,6 +287,7 @@ async function init(): Promise<void> {
             pickPlaceController.reset();
             panel.setFSMStatus(pickPlaceController.getStatus());
             renderer.setIKMarkers([]);
+            teleopController.clearTarget();
             teleopController.holdFromState(sim.getState());
             activeController = teleopController;
             void startTeleopCamera();
@@ -296,6 +297,7 @@ async function init(): Promise<void> {
               expiresAt: performance.now() + 3000,
             };
           } else {
+            teleopController.clearTarget();
             stopTeleopCamera();
             switchToManual();
             notice = {
@@ -384,6 +386,7 @@ async function init(): Promise<void> {
       teleopPanel.setRetryVisible(false);
       teleopPanel.setStatus('Status: Starting camera & pose model...', 'paused');
       wristRetargeter.startCalibration();
+      teleopController.clearTarget();
       try {
         await Promise.all([
           webcam.start(teleopPanel.getVideoElement()),
@@ -404,18 +407,41 @@ async function init(): Promise<void> {
               snapshot,
               renderer.getCameraHorizontalBasis()
             );
-            teleopPanel.updateReadout(snapshot, retarget);
-            renderer.setTeleopTarget(retarget.targetPos, retarget.inWorkspace);
 
-            if (!snapshot.tracked) {
-              teleopPanel.setStatus('Status: Tracking lost', 'lost');
+            const ready =
+              snapshot.tracked &&
+              retarget.phase === 'ready' &&
+              retarget.targetPos !== null;
+
+            if (ready && retarget.targetPos) {
+              teleopController.setTarget(retarget.targetPos, performance.now());
+            } else {
+              teleopController.clearTarget();
+            }
+
+            const ctrlStatus = teleopController.getStatus();
+            const dotPos = ctrlStatus.jumpTestActive
+              ? ctrlStatus.clampedTarget
+              : retarget.targetPos
+                ? clampToArmWorkspace(retarget.targetPos)
+                : null;
+            renderer.setTeleopTarget(
+              dotPos,
+              !ctrlStatus.jumpTestActive && retarget.inWorkspace
+            );
+            teleopPanel.updateReadout(snapshot, retarget, ctrlStatus);
+
+            if (ctrlStatus.jumpTestActive) {
+              teleopPanel.setStatus('Status: Active (jump safety test)', 'paused');
+            } else if (!snapshot.tracked) {
+              teleopPanel.setStatus('Status: Tracking lost (arm held)', 'lost');
             } else if (retarget.phase === 'calibrating') {
               teleopPanel.setStatus(
                 `Status: Calibrating — hold neutral (${retarget.calibrationRemainingS.toFixed(1)}s)`,
                 'paused'
               );
             } else {
-              teleopPanel.setStatus('Status: Active (target preview)', 'active');
+              teleopPanel.setStatus('Status: Active', 'active');
             }
           }
         );
@@ -425,6 +451,7 @@ async function init(): Promise<void> {
         console.warn('[Teleop] Init error:', err);
         poseTracker.stop();
         webcam.stop();
+        teleopController.clearTarget();
         renderer.setTeleopTarget(null);
         teleopPanel.setStatus(`Status: Tracking lost (${message})`, 'lost');
         teleopPanel.setRetryVisible(true);
@@ -435,6 +462,7 @@ async function init(): Promise<void> {
       poseTracker.stop();
       webcam.stop();
       wristRetargeter.reset();
+      teleopController.clearTarget();
       renderer.setTeleopTarget(null);
       teleopPanel.clearOverlay();
       teleopPanel.setRetryVisible(false);
@@ -449,8 +477,17 @@ async function init(): Promise<void> {
       },
       onRecalibrate: () => {
         if (activeTask === 'webcam_teleop') {
+          teleopController.clearTarget();
           wristRetargeter.startCalibration();
-          teleopPanel.setStatus('Status: Calibrating — hold neutral (1.5s)', 'paused');
+          teleopPanel.setStatus(
+            'Status: Calibrating — hold neutral (2.0s)',
+            'paused'
+          );
+        }
+      },
+      onTestJump: () => {
+        if (activeTask === 'webcam_teleop') {
+          teleopController.triggerJumpTest();
         }
       },
     });

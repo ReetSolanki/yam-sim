@@ -46,7 +46,7 @@ const UP_GAIN_PER_SW = 0.16;
 const DEPTH_GAIN_PER_SW = 0.42;
 
 export const TELEOP_Z_MIN = 0.021;
-export const TELEOP_Z_MAX = 0.155;
+export const TELEOP_Z_MAX = 0.165;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(Math.max(v, min), max);
@@ -62,6 +62,36 @@ export function isInsideArmWorkspace(pos: Vec3): boolean {
     z >= TELEOP_Z_MIN &&
     z <= TELEOP_Z_MAX
   );
+}
+
+export function clampToArmWorkspace(pos: Vec3): Vec3 {
+  const { minX, minRadius, maxRadius } = WORKSPACE.reach;
+  let x = Math.max(pos[0], minX);
+  let y = pos[1];
+  const z = clamp(pos[2], TELEOP_Z_MIN, TELEOP_Z_MAX);
+
+  const r = Math.hypot(x, y);
+  if (r > maxRadius) {
+    const scale = maxRadius / r;
+    x *= scale;
+    y *= scale;
+    if (x < minX) {
+      x = minX;
+      const maxY = Math.sqrt(Math.max(0, maxRadius * maxRadius - minX * minX));
+      y = Math.sign(y) * maxY;
+    }
+  } else if (r < minRadius) {
+    if (r < 1e-6) {
+      x = Math.max(minX, minRadius);
+      y = 0;
+    } else {
+      const scale = minRadius / r;
+      x *= scale;
+      y *= scale;
+    }
+  }
+
+  return [x, y, z];
 }
 
 function extractUserCoords(sample: ArmPoseSample): {
