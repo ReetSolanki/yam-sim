@@ -286,3 +286,33 @@ body,
   background: rgba(217, 56, 56, 0.22);
   color: #ff9c9c;
 }
+
+.task-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.task-select {
+  width: 100%;
+  padding: 6px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #141a23;
+  color: #e6edf7;
+  font-size: 12px;
+}
+
+.task-section[hidden] {
+  display: none;
+}
+
+.task2-empty {
+  padding: 12px 10px;
+  border-radius: 4px;
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  color: #9fb0c6;
+  font-size: 12px;
+  text-align: center;
+}

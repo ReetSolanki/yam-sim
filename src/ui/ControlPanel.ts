@@ -1,6 +1,7 @@
 import type { ControlCommand, SimState } from '../control/types';
 import type { PickPlaceStatus } from '../control/PickPlaceController';
 import type { SuccessCheckResult } from '../sim/evaluation';
+import { TASKS, type TaskId } from '../sim/tasks';
 import type { ActuatorInfo } from '../sim/YamSimulator';
 
 interface SliderRow {
@@ -10,6 +11,7 @@ interface SliderRow {
 }
 
 export interface ControlPanelCallbacks {
+  onTaskChange: (taskId: TaskId) => void;
   onResetSeed: (seed: number) => void;
   onJointChange: (jointIndex: number, value: number) => void;
   onGripperChange: (value: number) => void;
@@ -24,6 +26,9 @@ export interface ControlPanelCallbacks {
 export class ControlPanel {
   private readonly jointRows: SliderRow[] = [];
   private readonly gripperRow: SliderRow;
+  private readonly taskSelect: HTMLSelectElement;
+  private readonly task1Container: HTMLDivElement;
+  private readonly task2Container: HTMLDivElement;
   private readonly seedInput: HTMLInputElement;
   private readonly fsmStatusEl: HTMLDivElement;
   private readonly evalStatusEl: HTMLDivElement;
@@ -36,6 +41,7 @@ export class ControlPanel {
     gripperActuator: ActuatorInfo,
     initialCommand: ControlCommand,
     initialSeed: number,
+    initialTask: TaskId,
     callbacks: ControlPanelCallbacks
   ) {
     container.innerHTML = '';
@@ -50,7 +56,33 @@ export class ControlPanel {
       .addEventListener('click', () => callbacks.onResetHome());
     container.appendChild(header);
 
-    // Seeded reset row
+    // Task selector
+    const taskRow = document.createElement('div');
+    taskRow.className = 'task-row';
+    const taskLabel = document.createElement('label');
+    taskLabel.className = 'field-label';
+    taskLabel.textContent = 'Task';
+    this.taskSelect = document.createElement('select');
+    this.taskSelect.className = 'task-select';
+    TASKS.forEach((task) => {
+      const opt = document.createElement('option');
+      opt.value = task.id;
+      opt.textContent = task.label;
+      opt.disabled = !task.implemented;
+      this.taskSelect.appendChild(opt);
+    });
+    this.taskSelect.value = initialTask;
+    this.taskSelect.addEventListener('change', () => {
+      callbacks.onTaskChange(this.taskSelect.value as TaskId);
+    });
+    taskRow.append(taskLabel, this.taskSelect);
+    container.appendChild(taskRow);
+
+    // Task 1 container (existing Pick & Place UI unchanged)
+    this.task1Container = document.createElement('div');
+    this.task1Container.className = 'task-section';
+    container.appendChild(this.task1Container);
+
     const seedRow = document.createElement('div');
     seedRow.className = 'seed-row';
     seedRow.innerHTML = `
@@ -65,9 +97,8 @@ export class ControlPanel {
         this.seedInput.value = String(parsed);
         callbacks.onResetSeed(parsed);
       });
-    container.appendChild(seedRow);
+    this.task1Container.appendChild(seedRow);
 
-    // Main run controls
     const mainRow = document.createElement('div');
     mainRow.className = 'panel-actions';
     mainRow.innerHTML = `
@@ -78,14 +109,13 @@ export class ControlPanel {
       .addEventListener('click', () => callbacks.onRunPickPlace());
     (mainRow.querySelector('[data-action="manual"]') as HTMLButtonElement)
       .addEventListener('click', () => callbacks.onManualMode());
-    container.appendChild(mainRow);
+    this.task1Container.appendChild(mainRow);
 
     this.fsmStatusEl = document.createElement('div');
     this.fsmStatusEl.className = 'fsm-status fsm-idle';
     this.fsmStatusEl.textContent = 'State: IDLE';
-    container.appendChild(this.fsmStatusEl);
+    this.task1Container.appendChild(this.fsmStatusEl);
 
-    // Benchmark + Log export row
     const benchRow = document.createElement('div');
     benchRow.className = 'panel-actions';
     benchRow.innerHTML = `
@@ -102,14 +132,13 @@ export class ControlPanel {
       callbacks.onRunBenchmark100()
     );
     this.downloadBtn.addEventListener('click', () => callbacks.onDownloadLog());
-    container.appendChild(benchRow);
+    this.task1Container.appendChild(benchRow);
 
     this.evalStatusEl = document.createElement('div');
     this.evalStatusEl.className = 'ik-status';
     this.evalStatusEl.textContent = 'Result: Waiting for run';
-    container.appendChild(this.evalStatusEl);
+    this.task1Container.appendChild(this.evalStatusEl);
 
-    // Joint sliders
     const jointsGroup = document.createElement('div');
     jointsGroup.className = 'panel-group';
 
@@ -126,11 +155,11 @@ export class ControlPanel {
       this.jointRows.push(row.controls);
       jointsGroup.appendChild(row.element);
     });
-    container.appendChild(jointsGroup);
+    this.task1Container.appendChild(jointsGroup);
 
     const divider = document.createElement('div');
     divider.className = 'panel-divider';
-    container.appendChild(divider);
+    this.task1Container.appendChild(divider);
 
     const gripperRow = this.createSliderRow(
       gripperActuator.label,
@@ -142,14 +171,34 @@ export class ControlPanel {
       (val) => callbacks.onGripperChange(val)
     );
     this.gripperRow = gripperRow.controls;
-    container.appendChild(gripperRow.element);
+    this.task1Container.appendChild(gripperRow.element);
 
     const ikBtn = document.createElement('button');
     ikBtn.type = 'button';
     ikBtn.className = 'btn-action btn-full';
     ikBtn.textContent = 'Run 10-Pt IK Check';
     ikBtn.addEventListener('click', () => callbacks.onRunIKTest());
-    container.appendChild(ikBtn);
+    this.task1Container.appendChild(ikBtn);
+
+    // Task 2 container (empty placeholder panel for Step 2)
+    this.task2Container = document.createElement('div');
+    this.task2Container.className = 'task-section task2-panel';
+    this.task2Container.innerHTML = `
+      <div class="task2-empty">Webcam Teleop panel ready.</div>
+    `;
+    container.appendChild(this.task2Container);
+
+    this.setActiveTask(initialTask);
+  }
+
+  public getTask2Container(): HTMLDivElement {
+    return this.task2Container;
+  }
+
+  public setActiveTask(taskId: TaskId): void {
+    this.taskSelect.value = taskId;
+    this.task1Container.hidden = taskId !== 'pick_place_bin';
+    this.task2Container.hidden = taskId !== 'webcam_teleop';
   }
 
   private createSliderRow(
