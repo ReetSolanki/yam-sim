@@ -14,6 +14,8 @@ import { WebcamTeleopController } from './control/WebcamTeleopController';
 import { MujocoRenderer } from './render/MujocoRenderer';
 import { ControlPanel } from './ui/ControlPanel';
 import { WebcamManager } from './teleop/WebcamManager';
+import { PoseTracker } from './teleop/PoseTracker';
+import { WristRetargeter } from './teleop/WristRetargeter';
 import { TeleopPanel } from './ui/TeleopPanel';
 
 interface HudNotice {
@@ -375,29 +377,65 @@ async function init(): Promise<void> {
     );
 
     const webcam = new WebcamManager();
+    const poseTracker = new PoseTracker();
+    const wristRetargeter = new WristRetargeter();
 
     const startTeleopCamera = async (): Promise<void> => {
       teleopPanel.setRetryVisible(false);
-      teleopPanel.setStatus('Status: Requesting camera permission...', 'paused');
+      teleopPanel.setStatus('Status: Starting camera & pose model...', 'paused');
+      wristRetargeter.startCalibration();
       try {
-        await webcam.start(teleopPanel.getVideoElement());
+        await Promise.all([
+          webcam.start(teleopPanel.getVideoElement()),
+          poseTracker.ensureInitialized(),
+        ]);
         if (activeTask !== 'webcam_teleop') {
+          poseTracker.stop();
           webcam.stop();
           return;
         }
         teleopPanel.syncCanvasSize();
-        teleopPanel.setStatus('Status: Camera preview active', 'active');
+        poseTracker.start(
+          teleopPanel.getVideoElement(),
+          teleopPanel.getCanvasElement(),
+          (snapshot) => {
+            if (activeTask !== 'webcam_teleop') return;
+            const retarget = wristRetargeter.update(
+              snapshot,
+              renderer.getCameraHorizontalBasis()
+            );
+            teleopPanel.updateReadout(snapshot, retarget);
+            renderer.setTeleopTarget(retarget.targetPos, retarget.inWorkspace);
+
+            if (!snapshot.tracked) {
+              teleopPanel.setStatus('Status: Tracking lost', 'lost');
+            } else if (retarget.phase === 'calibrating') {
+              teleopPanel.setStatus(
+                `Status: Calibrating — hold neutral (${retarget.calibrationRemainingS.toFixed(1)}s)`,
+                'paused'
+              );
+            } else {
+              teleopPanel.setStatus('Status: Active (target preview)', 'active');
+            }
+          }
+        );
       } catch (err) {
         const message =
-          err instanceof Error ? err.message : 'Camera permission denied';
-        console.warn('[Teleop] Camera error:', err);
+          err instanceof Error ? err.message : 'Camera or MediaPipe init failed';
+        console.warn('[Teleop] Init error:', err);
+        poseTracker.stop();
+        webcam.stop();
+        renderer.setTeleopTarget(null);
         teleopPanel.setStatus(`Status: Tracking lost (${message})`, 'lost');
         teleopPanel.setRetryVisible(true);
       }
     };
 
     const stopTeleopCamera = (): void => {
+      poseTracker.stop();
       webcam.stop();
+      wristRetargeter.reset();
+      renderer.setTeleopTarget(null);
       teleopPanel.clearOverlay();
       teleopPanel.setRetryVisible(false);
       teleopPanel.setStatus('Status: Camera stopped', 'neutral');
@@ -409,9 +447,16 @@ async function init(): Promise<void> {
           void startTeleopCamera();
         }
       },
+      onRecalibrate: () => {
+        if (activeTask === 'webcam_teleop') {
+          wristRetargeter.startCalibration();
+          teleopPanel.setStatus('Status: Calibrating — hold neutral (1.5s)', 'paused');
+        }
+      },
     });
 
     window.addEventListener('beforeunload', () => {
+      poseTracker.dispose();
       webcam.stop();
     });
 

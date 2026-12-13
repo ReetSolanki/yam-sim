@@ -92,6 +92,14 @@ export class MujocoRenderer {
   private readonly tcpDot: THREE.Mesh;
   private readonly tcpRay: THREE.Line;
   private readonly tcpRayPosAttr: THREE.BufferAttribute;
+  private readonly tmpCamDir = new THREE.Vector3();
+  private readonly tmpCamUp = new THREE.Vector3();
+  private readonly teleopTargetGroup = new THREE.Group();
+  private readonly teleopTargetDot: THREE.Mesh;
+  private readonly teleopTargetMat: THREE.MeshBasicMaterial;
+  private readonly teleopDropLinePosAttr: THREE.BufferAttribute;
+  private readonly teleopFloorRing: THREE.Mesh;
+  private readonly teleopFloorRingMat: THREE.MeshBasicMaterial;
 
   constructor(container: HTMLElement, mujoco: MujocoModule, model: MujocoModel) {
     this.container = container;
@@ -171,6 +179,43 @@ export class MujocoRenderer {
       new THREE.LineBasicMaterial({ color: 0x00e5ff })
     );
     this.mujocoRoot.add(this.tcpRay);
+    this.teleopTargetMat = new THREE.MeshBasicMaterial({
+      color: 0xff5fd7,
+    });
+    this.teleopTargetDot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.011, 20, 16),
+      this.teleopTargetMat
+    );
+    this.teleopTargetGroup.add(this.teleopTargetDot);
+
+    const dropGeo = new THREE.BufferGeometry();
+    this.teleopDropLinePosAttr = new THREE.BufferAttribute(new Float32Array(6), 3);
+    dropGeo.setAttribute('position', this.teleopDropLinePosAttr);
+    const dropLine = new THREE.Line(
+      dropGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xff5fd7,
+        transparent: true,
+        opacity: 0.65,
+      })
+    );
+    this.teleopTargetGroup.add(dropLine);
+
+    this.teleopFloorRingMat = new THREE.MeshBasicMaterial({
+      color: 0xff5fd7,
+      transparent: true,
+      opacity: 0.8,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.teleopFloorRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.010, 0.016, 24),
+      this.teleopFloorRingMat
+    );
+    this.teleopTargetGroup.add(this.teleopFloorRing);
+
+    this.teleopTargetGroup.visible = false;
+    this.mujocoRoot.add(this.teleopTargetGroup);
 
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.handlePointerDown);
@@ -230,6 +275,47 @@ export class MujocoRenderer {
         mesh.visible = false;
       }
     }
+  }
+
+  public getCameraHorizontalBasis(): {
+    right: [number, number];
+    forward: [number, number];
+  } {
+    // Three.js (tx, ty, tz) -> MuJoCo (mx = tx, my = -tz, mz = ty)
+    this.camera.getWorldDirection(this.tmpCamDir);
+    let fx = this.tmpCamDir.x;
+    let fy = -this.tmpCamDir.z;
+    let len = Math.hypot(fx, fy);
+
+    if (len < 1e-4) {
+      this.tmpCamUp.set(0, 1, 0).applyQuaternion(this.camera.quaternion);
+      fx = this.tmpCamUp.x;
+      fy = -this.tmpCamUp.z;
+      len = Math.hypot(fx, fy) || 1;
+    }
+
+    const fwd: [number, number] = [fx / len, fy / len];
+    // Right-handed in MuJoCo XY (+Z up): right x fwd = +Z => right = (fy, -fx)
+    const right: [number, number] = [fwd[1], -fwd[0]];
+    return { right, forward: fwd };
+  }
+
+  public setTeleopTarget(pos: Vec3 | null, inReach = true): void {
+    if (!pos) {
+      this.teleopTargetGroup.visible = false;
+      return;
+    }
+
+    this.teleopTargetGroup.visible = true;
+    const color = inReach ? 0xff5fd7 : 0xffaa33;
+    this.teleopTargetMat.color.setHex(color);
+    this.teleopFloorRingMat.color.setHex(color);
+
+    this.teleopTargetDot.position.set(pos[0], pos[1], pos[2]);
+    this.teleopFloorRing.position.set(pos[0], pos[1], 0.0022);
+    this.teleopDropLinePosAttr.setXYZ(0, pos[0], pos[1], pos[2]);
+    this.teleopDropLinePosAttr.setXYZ(1, pos[0], pos[1], 0.0022);
+    this.teleopDropLinePosAttr.needsUpdate = true;
   }
 
   private setupLights(): void {

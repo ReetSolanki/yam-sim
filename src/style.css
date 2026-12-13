@@ -380,3 +380,14 @@ body,
   line-height: 1.4;
   color: #8f9fb3;
 }
+
+.teleop-readout {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #c9d6e6;
+}
