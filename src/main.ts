@@ -13,6 +13,8 @@ import { PickPlaceController } from './control/PickPlaceController';
 import { WebcamTeleopController } from './control/WebcamTeleopController';
 import { MujocoRenderer } from './render/MujocoRenderer';
 import { ControlPanel } from './ui/ControlPanel';
+import { WebcamManager } from './teleop/WebcamManager';
+import { TeleopPanel } from './ui/TeleopPanel';
 
 interface HudNotice {
   text: string;
@@ -285,12 +287,14 @@ async function init(): Promise<void> {
             renderer.setIKMarkers([]);
             teleopController.holdFromState(sim.getState());
             activeController = teleopController;
+            void startTeleopCamera();
             notice = {
               text: 'Switched to Task 2: Webcam Teleop',
               isError: false,
               expiresAt: performance.now() + 3000,
             };
           } else {
+            stopTeleopCamera();
             switchToManual();
             notice = {
               text: 'Switched to Task 1: Pick & Place into Bin',
@@ -369,6 +373,47 @@ async function init(): Promise<void> {
         },
       }
     );
+
+    const webcam = new WebcamManager();
+
+    const startTeleopCamera = async (): Promise<void> => {
+      teleopPanel.setRetryVisible(false);
+      teleopPanel.setStatus('Status: Requesting camera permission...', 'paused');
+      try {
+        await webcam.start(teleopPanel.getVideoElement());
+        if (activeTask !== 'webcam_teleop') {
+          webcam.stop();
+          return;
+        }
+        teleopPanel.syncCanvasSize();
+        teleopPanel.setStatus('Status: Camera preview active', 'active');
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Camera permission denied';
+        console.warn('[Teleop] Camera error:', err);
+        teleopPanel.setStatus(`Status: Tracking lost (${message})`, 'lost');
+        teleopPanel.setRetryVisible(true);
+      }
+    };
+
+    const stopTeleopCamera = (): void => {
+      webcam.stop();
+      teleopPanel.clearOverlay();
+      teleopPanel.setRetryVisible(false);
+      teleopPanel.setStatus('Status: Camera stopped', 'neutral');
+    };
+
+    const teleopPanel = new TeleopPanel(panel.getTask2Container(), {
+      onRetryCamera: () => {
+        if (activeTask === 'webcam_teleop') {
+          void startTeleopCamera();
+        }
+      },
+    });
+
+    window.addEventListener('beforeunload', () => {
+      webcam.stop();
+    });
 
     let notice: HudNotice = {
       text: 'Use the Task selector to switch between Task 1 and Task 2',

@@ -316,3 +316,67 @@ body,
   font-size: 12px;
   text-align: center;
 }
+
+.teleop-status {
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.teleop-neutral {
+  background: rgba(255, 255, 255, 0.05);
+  color: #b7c4d6;
+}
+
+.teleop-active {
+  background: rgba(31, 138, 82, 0.25);
+  border-color: rgba(53, 208, 127, 0.5);
+  color: #6ef0ab;
+}
+
+.teleop-paused {
+  background: rgba(217, 155, 38, 0.22);
+  border-color: rgba(255, 209, 102, 0.5);
+  color: #ffd166;
+}
+
+.teleop-lost {
+  background: rgba(217, 56, 56, 0.25);
+  border-color: rgba(255, 107, 107, 0.55);
+  color: #ff9c9c;
+}
+
+.teleop-preview-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #0d1219;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.teleop-video,
+.teleop-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+
+.teleop-canvas {
+  pointer-events: none;
+}
+
+.teleop-hint {
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #8f9fb3;
+}
